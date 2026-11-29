@@ -19,16 +19,23 @@
 //! `healthy` waits for a done line whose id is at or after the reload, so a
 //! line left over from an earlier rotation never counts.
 //!
-//! Countersign usually runs as root and these files usually sit in a
-//! user's directory, so nothing here follows a symlink, and the done file
-//! is read with a size cap. Keep both files in a directory no container
-//! mounts: anything that can write the done file can claim a reload went
-//! well. Pair this consumer with `prove_new_key` so that claim is checked
-//! against the issuer's own meter.
+//! The timer runs Countersign as a sandboxed dynamic user with
+//! `ProtectHome=yes`, so the two files can't live in a home directory.
+//! Share a directory through a group instead: owned by `root:<group>`,
+//! mode 2770, with the workload's user and the unit
+//! (`SupplementaryGroups=<group>`, `ReadWritePaths=<dir>`) both in the
+//! group. The request file is made world-readable whatever the unit's
+//! umask, since it holds nothing secret.
+//!
+//! Others can write in that directory, so nothing here follows a symlink,
+//! and the done file is read with a size cap. Keep it out of every
+//! container mount: anything that can write the done file can claim a
+//! reload went well. Pair this consumer with `prove_new_key` so that claim
+//! is checked against the issuer's own meter.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -99,6 +106,9 @@ impl TriggerFile {
         }
         {
             let mut f = OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp).map_err(|e| io(e, &tmp))?;
+            // The unit runs with UMask=0077, which would leave the request
+            // unreadable to the workload's user.
+            f.set_permissions(fs::Permissions::from_mode(0o644)).map_err(|e| io(e, &tmp))?;
             f.write_all(format!("{id} countersign\n").as_bytes()).map_err(|e| io(e, &tmp))?;
             f.sync_all().map_err(|e| io(e, &tmp))?;
         }
@@ -162,7 +172,6 @@ impl Consumer for TriggerFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("countersign-trigger-{name}-{}", std::process::id()));

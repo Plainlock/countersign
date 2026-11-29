@@ -57,12 +57,13 @@ name = "OPENROUTER_API_KEY"
 # compose stack fed from Infisical, say). Countersign drops `request`; a
 # systemd path unit on the host restarts the workload and writes
 # "<id> ok" or "<id> fail <why>" to `done`, echoing the id from `request`.
-# Keep both files out of every container mount, and turn on prove_new_key.
+# The directory is shared through a group (docs/install.md). Keep it out of
+# every container mount, and turn on prove_new_key.
 # [[secret.openrouter-myapp.consumer]]
 # kind = "trigger"
 # name = "myapp"
-# request = "/home/you/.myapp/rotation/reload-requested"
-# done = "/home/you/.myapp/rotation/reload-done"
+# request = "/var/lib/myapp-rotation/reload-requested"
+# done = "/var/lib/myapp-rotation/reload-done"
 
 # Asked after every deploy is live. A failure rolls back while the old
 # key still works.

@@ -7,7 +7,10 @@
 set -eu
 unit=${COUNTERSIGN_UNIT:-/etc/systemd/system/countersign.service}
 creds=$(sed -n 's/^\(LoadCredentialEncrypted=[A-Za-z0-9._-]*\)[[:space:]]*$/--property=\1/p' "$unit")
-# shellcheck disable=SC2086 # one --property per credential, split on purpose
+# A trigger or file consumer needs the same group and writable paths as the
+# timer, or `rotate` from here couldn't reach them.
+extra=$(sed -n 's/^\(\(SupplementaryGroups\|ReadWritePaths\)=[A-Za-z0-9._/-]*\)[[:space:]]*$/--property=\1/p' "$unit")
+# shellcheck disable=SC2086 # one --property per line, split on purpose
 exec systemd-run --pipe --wait --collect --quiet \
   --property=DynamicUser=yes \
   --property=StateDirectory=countersign \
@@ -20,5 +23,5 @@ exec systemd-run --pipe --wait --collect --quiet \
   --property=ProtectSystem=strict \
   --property=ProtectHome=yes \
   --property=PrivateTmp=yes \
-  $creds \
+  $creds $extra \
   /usr/local/bin/countersign "$@"

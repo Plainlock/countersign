@@ -100,6 +100,31 @@ sudo countersign-admin rotate openrouter-myapp
 journalctl -u countersign -f
 ```
 
+## A workload that reloads from the store
+
+A `trigger` consumer is for a workload that loads its key from Infisical
+when it restarts, such as a docker compose stack. Countersign drops a
+request file, a unit on the host restarts the workload and writes
+`<id> ok` (or `<id> fail <why>`) to a done file, echoing the id from the
+request.
+
+The timer runs with `ProtectHome=yes` as a dynamic user, so share a
+directory outside `/home` through a group:
+
+```sh
+sudo groupadd --system myapp-rotation
+sudo usermod -aG myapp-rotation you          # the user whose unit restarts the workload
+sudo install -d -o root -g myapp-rotation -m 2770 /var/lib/myapp-rotation
+```
+
+Then uncomment `SupplementaryGroups=myapp-rotation` and
+`ReadWritePaths=/var/lib/myapp-rotation` in `countersign.service`, and
+write the done file group-readable (mode 0640). Keep the directory out of
+every container mount, since whatever can write the done file can claim a
+reload went well, and set `prove_new_key = true` so the issuer's own meter
+has the last word. Log out and back in once so your session picks up the
+new group.
+
 ## Day to day
 
 ```sh

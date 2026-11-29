@@ -38,6 +38,10 @@ LimitCORE=0
 # A file consumer writes outside the sandbox: list its directory here, and
 # give the unit a fixed User= that can write it instead of DynamicUser=.
 #ReadWritePaths=/etc/myapp
+# A trigger consumer shares a directory with the workload's user through a
+# group (see docs/install.md). countersign-admin copies both lines.
+#SupplementaryGroups=myapp-rotation
+#ReadWritePaths=/var/lib/myapp-rotation
 
 NoNewPrivileges=yes
 ProtectSystem=strict
