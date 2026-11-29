@@ -1,0 +1,36 @@
+#!/bin/sh
+# Run by countersign-alert.service when a countersign.service run fails:
+# exit 3 (a hold, a foreign key, a tripwire) or a crash. Logs the run's
+# last lines to the journal at crit, then hands them to an optional hook,
+# /etc/countersign/alert-hook, on stdin. The hook is how this reaches a
+# person (a chat post, a mail, a pager); it runs as root, so it must be
+# owned by root and writable by nobody else, or it is skipped.
+#
+# Countersign never prints a key value, so the lines are safe to pass on.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+id=$(systemctl show -p InvocationID --value countersign.service 2>/dev/null)
+if [ -n "$id" ]; then
+  out=$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$id" 2>/dev/null)
+else
+  out=$(journalctl --no-pager -o cat -u countersign.service -n 40 2>/dev/null)
+fi
+out=$(printf '%s\n' "$out" | tail -n 40 | tail -c 4000)
+[ -n "$out" ] || out="countersign.service failed; no output was logged"
+
+printf 'countersign needs a person:\n%s\n' "$out" | systemd-cat -t countersign-alert -p crit
+
+hook=/etc/countersign/alert-hook
+[ -e "$hook" ] || exit 0
+if [ -L "$hook" ] || [ ! -f "$hook" ] || [ ! -x "$hook" ]; then
+  echo "countersign-alert: $hook is not a plain executable file; skipped" | systemd-cat -t countersign-alert -p err
+  exit 1
+fi
+owner=$(stat -c %u "$hook")
+mode=$(stat -c %a "$hook")
+if [ "$owner" != 0 ] || [ $(( 0$mode & 022 )) -ne 0 ]; then
+  echo "countersign-alert: $hook must be owned by root and not group- or world-writable; skipped" | systemd-cat -t countersign-alert -p err
+  exit 1
+fi
+printf '%s\n' "$out" | timeout 60 "$hook"

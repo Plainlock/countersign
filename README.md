@@ -26,7 +26,7 @@ The things that could turn it into a weapon are locked down too:
 
 1. Mint a new key at the issuer.
 2. Stage it: every consumer first, then the store, each read back to check it landed.
-3. Reload (a Railway redeploy, say) and wait until each consumer is live and healthy, then run your smoke checks. With `prove_new_key`, also wait for the new key's own meter to show it's in use. A failure anywhere rolls back to the old key.
+3. Reload (a Railway redeploy, say) and wait until each consumer is live and healthy, then run your smoke checks. With `prove_new_key`, also wait for the new key's own meter to show it's in use. A failure anywhere rolls back to the old key, and the new key is deleted only once every consumer reports healthy on the old one again.
 4. Drain: watch the old key's meter until it's quiet.
 5. Revoke the old key.
 
@@ -63,7 +63,7 @@ To run it for real, follow [docs/install.md](docs/install.md): build, make the t
 | `audit verify [--pubkey HEX]` | Check every entry's chain link and signature. |
 | `keygen DIR`, `audit-pubkey` | Make the host keys; print the audit public key to write down. |
 
-Exit code 3 means a person needs to look: an alarm, a hold, or a rollback.
+Exit code 3 means a person needs to look: an alarm, a hold, or a rollback. The service's `OnFailure=` hands that to `countersign-alert`, which logs it at crit and runs your `/etc/countersign/alert-hook`.
 
 ## Tests
 
@@ -71,19 +71,19 @@ Exit code 3 means a person needs to look: an alarm, a hold, or a rollback.
 cargo test --workspace
 ```
 
-92 tests:
+95 tests:
 
-- 44 in the engine: fingerprints, the signed audit chain, and 32 whole rotations against a mock world, covering stray copies, tripwires, free-model traffic, slow and failed deploys, a reload that reports success but changes nothing, mint timeouts, crashes at every step, failed revokes and store drift.
+- 46 in the engine: fingerprints, the signed audit chain, and 34 whole rotations against a mock world, covering stray copies, tripwires, free-model traffic, slow and failed deploys, a rollback whose own reload fails, a reload that reports success but changes nothing, mint timeouts, crashes at every step, failed revokes and store drift.
 - 33 provider tests against fixture responses, checking the requests each provider sends as well as how it reads the answers.
-- 15 for the CLI: the config format, the SSH signature check (including a signature made by `ssh-keygen`), and 7 whole runs of the real code against a fake cloud, from a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file, to a tampered config and audit log.
+- 16 for the CLI: the config format, the SSH signature check (including a signature made by `ssh-keygen`), and 7 whole runs of the real code against a fake cloud, from a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file, to a tampered config and audit log.
 
 Most assert that no request ever hit a dead key and no secret value reached disk.
 
 ## What isn't verified yet
 
 - Railway's GraphQL shapes come from its docs and community schema dumps.
-- Infisical's read of a previous secret version is used only for rollback after a crash; if it doesn't work, the rotation holds instead of guessing.
-- How quickly OpenRouter's meter moves, and whether a refused call moves `last_used_at`.
+- Infisical's read of a previous secret version. Under the systemd timer every run is a new process, so any rollback after the first run of a rotation (a health check that fails later, a verify timeout) gets the old value this way. If the read doesn't work, or returns anything but the old key, the rotation holds with both keys alive instead of guessing.
+- How quickly OpenRouter's meter and `last_used_at` move after a request. OpenRouter documents `last_used_at` as the most recent usage recorded, but not how soon it updates.
 
 `countersign check` plus one rotation against throwaway accounts will settle all three.
 

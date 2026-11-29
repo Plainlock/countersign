@@ -1,6 +1,6 @@
 # Countersign: design
 
-Status: v0.1 built, Nov 28, 2026. Engine, signed config, signed audit log, seven providers, the CLI and systemd units, with 92 tests. Not yet run against a live account; see Known imperfections.
+Status: v0.1 built, Nov 28, 2026. Engine, signed config, signed audit log, seven providers, the CLI and systemd units, with 95 tests. First live rotation run Nov 29, 2026 against Argus's OpenRouter key; see Known imperfections.
 
 ## The one idea: revoke on proof
 
@@ -48,7 +48,7 @@ A systemd timer runs `countersign tick` every 15 minutes. Each run does a census
 6. **Tripwire** (optional): cap the old key near zero and watch it.
 7. **Revoke** the old key. The audit entry records which proof justified it.
 
-**Rollback.** Any failure before the drain rolls back: the old value goes back to every consumer that was written, then consumers are reloaded if they had been, and the new key is revoked. Every write, the store's included, lands before any reload, so a workload that reloads from the store finds the old value there. The old value comes from memory, or from the store, which still holds it because the store is written last (or holds it as its previous version). A write that was refused (403) is known not to have landed and isn't restored. A write that timed out may have landed, so it is restored. If any restore fails, Countersign holds with both keys alive rather than guess.
+**Rollback.** Any failure before the drain rolls back: the old value goes back to every consumer that was written, then consumers are reloaded if they had been. A rollback with no reload deletes the new key at once. A rollback that reloaded waits (phase `rolling_back`) until every reloaded consumer reports healthy again, because until then it may still be running on the new key; only then is the new key deleted. A consumer that reports unhealthy, or is still pending after `verify_timeout`, holds the rotation with both keys alive. Every write, the store's included, lands before any reload, so a workload that reloads from the store finds the old value there. The old value comes from memory, or from the store, which still holds it because the store is written last (or holds it as its previous version). A write that was refused (403) is known not to have landed and isn't restored. A write that timed out may have landed, so it is restored. If any restore fails, Countersign holds with both keys alive rather than guess.
 
 **Crashes.** State is saved after every step, and the audit log with it. The new value is never written to disk. Just before a mint, state records the label it's about to use; if the run dies before the key is recorded (or the mint call timed out but went through), the next run finds that key by its label and deletes it, since it was never delivered anywhere. If a run dies mid-staging, the next run can't finish staging, so it restores every consumer that can't show it still holds the old key, deletes the new key, and retries after the backoff. A crash during the drain resumes from state alone, because draining needs only key ids. A revoke that fails is retried every run until it lands.
 
@@ -149,7 +149,12 @@ These are documented rather than engineered away.
 - Every rotation redeploys consumers that read env vars. Runtime fetch removes this.
 - `init` must adopt each existing key. If the issuer can't say which key id matches the stored value, `init` asks.
 - Several secrets on one issuer account share a list of known keys, so the census doesn't flag each other's. If the issuer lists the management key itself, add it to `ignore_keys`.
-- Not yet run against live accounts. Railway's GraphQL shapes, Infisical's reads by version number, and how fast OpenRouter's meter moves are taken from docs and checked against fixtures only. `countersign check` and one rotation against throwaway accounts are the real test.
+- Run live once (Nov 29, 2026: Argus's OpenRouter key, Infisical, a trigger consumer). Railway's GraphQL shapes and Infisical's reads by version number are still checked against fixtures only. Under the systemd timer every run is a new process, so a rollback in any run after the first gets the old value from Infisical's version history; if that read fails or returns anything but the old key, the rotation holds rather than guess.
+- The drain is only as good as the meter's resolution. OpenRouter moves `usage` on spend and `last_used_at` on use; it doesn't document how soon `last_used_at` updates. A copy that calls less often than `quiet`, or whose calls show up later than `quiet`, looks like silence and gets revoked. Set `quiet` above the longest gap you expect between legitimate calls, and use the tripwire where a revoke that surprises someone matters.
+- The census alarms once per key it didn't mint. On a shared account the first run raises one alarm per existing key, which can bury a real one. Give the secret its own OpenRouter workspace (`workspace_id`), or list the known keys in `ignore_keys`.
+- A hold alerts once, on the run that holds. Later runs exit 0 while it stays held; `status` exits 3.
+- A minted OpenRouter key gets `limit_usd` as a lifetime total unless `limit_reset` is set. Match it to the key you adopt.
+- The host is the trust boundary. Anyone who becomes root there (or a user in the `docker` group, which amounts to root) can read the credential store's plaintext at run time or swap the binary. The signed config and the sandbox stop a config edit and a compromised workload; they don't stop a compromised host.
 - Linux and systemd only. macOS would need a launchd job.
 - Config signatures must come from an ed25519 key. Security-key (`sk-ssh-ed25519`) signatures, which would make every config change need a hardware tap, are a good v0.2 addition.
 
@@ -162,11 +167,11 @@ These are documented rather than engineered away.
 ## v0.1 status
 
 - Three crates: `countersign-core` (engine, state, ledger, signed audit log, mock world), `countersign-providers` (the seven providers and the pinned HTTP layer) and `countersign` (config, signature check, commands, demo).
-- 92 tests pass, clippy clean:
-  - 32 engine rotations against the mock world, including slow and never-finishing deploys, a workload that reloads from the store, a reload that reports success but changes nothing, free-model traffic, mint timeouts, crashes at every step, failed revokes, holds resolved by hand and store drift.
+- 95 tests pass, clippy clean:
+  - 34 engine rotations against the mock world, including slow and never-finishing deploys, rollbacks that wait for the old key to be back before deleting the new one, a rollback whose own reload fails, a workload that reloads from the store, a reload that reports success but changes nothing, free-model traffic, mint timeouts, crashes at every step, failed revokes, holds resolved by hand and store drift.
   - 33 provider tests against fixture responses and the local filesystem, each checking the requests it sends as well as how it reads the answers.
   - 7 whole runs of the real CLI code against a fake cloud: a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file; a crashed deploy that rolls back; a stray copy that holds; a burn; a hand-made key the census catches; a tampered config and a tampered audit log; and a `check` that writes nothing. Each asserts that no request hit a dead key and no secret reached disk.
-  - 20 unit tests for fingerprints, the signed audit chain, the config format and the signature check (one against a signature made by `ssh-keygen`).
+  - 21 unit tests for fingerprints, the signed audit chain, the config format and the signature check (one against a signature made by `ssh-keygen`).
 - Commands: `check`, `init`, `tick`, `rotate`, `burn`, `status`, `resolve`, `audit verify`, `audit-pubkey`, `keygen`, `demo`.
 
 ## Sources

@@ -1,0 +1,14 @@
+# Countersign: tell a person that a run needs them. Started by
+# countersign.service's OnFailure= on exit 3 (a hold, a foreign key, a
+# tripwire) or a crash. See /usr/local/libexec/countersign-alert.
+
+[Unit]
+Description=Countersign: tell a person a run needs them
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/countersign-alert
+TimeoutStartSec=2min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes

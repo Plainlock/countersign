@@ -86,7 +86,10 @@ pub fn phase(p: &Phase, now: u64) -> String {
     match p {
         Phase::Staging { done } => format!("staging ({} written)", done.len()),
         Phase::Staged => "staged, reloading".into(),
-        Phase::Reloaded { since } => format!("waiting for deploys to go live ({} so far)", span(now.saturating_sub(*since))),
+        Phase::Reloaded { since } => format!(
+            "reloaded {} ago; each run checks health (and first use of the new key, if asked) before the drain starts",
+            span(now.saturating_sub(*since))
+        ),
         Phase::Draining { started, quiet_since, .. } => format!(
             "draining the old key for {}, quiet for {}",
             span(now.saturating_sub(*started)),
@@ -96,6 +99,10 @@ pub fn phase(p: &Phase, now: u64) -> String {
         Phase::Tripwire { until, .. } => format!("tripwire armed for {} more", span(until.saturating_sub(now))),
         Phase::Revoking { .. } => "revoke failed, retrying every run".into(),
         Phase::Done => "done".into(),
+        Phase::RollingBack { since, reason, .. } => format!(
+            "rolling back ({reason}); old key restored {} ago, waiting for consumers to report healthy before deleting the new key",
+            span(now.saturating_sub(*since))
+        ),
         Phase::RolledBack { reason } => format!("rolled back: {reason}"),
         Phase::Held { reason } => format!("HELD: {}", hold(reason)),
     }

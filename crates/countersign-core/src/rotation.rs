@@ -89,6 +89,11 @@ pub enum Phase {
     /// The old key has earned its revoke, but the issuer call failed.
     /// Retried every run until it goes through.
     Revoking { proof: Proof },
+    /// Rolling back: the old value is back on every consumer and they were
+    /// told to reload at `since`. The new key is revoked only once each of
+    /// `restored` reports healthy on it, because until then a consumer may
+    /// still be running on the new key.
+    RollingBack { since: u64, reason: String, restored: Vec<String> },
     Done,
     RolledBack { reason: String },
     /// Stopped for a human. The old key stays alive.

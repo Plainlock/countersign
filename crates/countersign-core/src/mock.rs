@@ -47,6 +47,13 @@ pub struct MockApp {
     /// Reload reports success but the process keeps what it had loaded
     /// (a restart script that exits 0 without recreating the container).
     pub ignore_reload: bool,
+    /// Every deploy answers "still deploying" for this many health checks.
+    pub deploy_takes: u32,
+    /// Store readers only: this many reloads work, then the reload script
+    /// dies on every later one and says so in its done file.
+    pub reloads_before_dying: Option<u32>,
+    /// Set once the reload script has died: health reports the failure.
+    pub reload_died: bool,
 }
 
 #[derive(Debug, Default)]
@@ -247,6 +254,7 @@ impl Consumer for MockSink {
             return Err(ProviderError::Transient("deploy failed".into()));
         }
         app.loaded = app.stored.clone();
+        app.deploying_for = app.deploying_for.max(app.deploy_takes);
         let name = self.name.clone();
         w.calls.push(format!("{name}: redeployed"));
         Ok(())
@@ -302,7 +310,17 @@ impl Consumer for MockStoreReader {
         if app.fail_reload {
             return Err(ProviderError::Transient("reload script failed".into()));
         }
-        if !app.ignore_reload {
+        let dies = match app.reloads_before_dying.as_mut() {
+            Some(0) => true,
+            Some(n) => {
+                *n -= 1;
+                false
+            }
+            None => false,
+        };
+        if dies {
+            app.reload_died = true;
+        } else if !app.ignore_reload {
             app.loaded = from_store;
         }
         let name = self.name.clone();
@@ -310,6 +328,9 @@ impl Consumer for MockStoreReader {
         Ok(())
     }
     fn healthy(&self, since: u64) -> Result<Health, ProviderError> {
+        if self.w.borrow().apps[&self.name].reload_died {
+            return Ok(Health::Unhealthy("reload failed: infisical unreachable".into()));
+        }
         MockSink::new(self.w.clone(), &self.name).healthy(since)
     }
 }

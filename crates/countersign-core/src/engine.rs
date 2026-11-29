@@ -583,6 +583,10 @@ impl Engine {
                 Step::Waiting
             }
 
+            Phase::RollingBack { since, reason, restored } => {
+                self.await_rollback(now, st, audit, report, since, reason, restored)
+            }
+
             Phase::Revoking { proof } => {
                 let old = rot.old.clone().expect("revoking implies an old key");
                 self.revoke_and_complete(now, st, audit, report, &old.key_id, proof)
@@ -724,8 +728,9 @@ impl Engine {
     }
 
     /// Put the old value back on `written` consumers, then delete the new
-    /// key. If any consumer can't be restored, the new key stays alive and
-    /// the rotation holds, because that consumer may still be using it.
+    /// key, after a reload only once each one reports healthy again. If any
+    /// consumer can't be restored, the new key stays alive and the rotation
+    /// holds, because that consumer may still be using it.
     #[allow(clippy::too_many_arguments)]
     fn roll_back(
         &mut self,
@@ -768,6 +773,66 @@ impl Engine {
         if !failed.is_empty() {
             return self.hold(now, st, audit, report, HoldReason::RollbackIncomplete { failed });
         }
+        self.new_value = None;
+        self.old_value = None;
+        if reload && !restored.is_empty() {
+            // The reloads were only asked for. Until each consumer shows it
+            // came back on the old key, it may still be running on the new
+            // one, so the new key stays alive for now.
+            for name in &restored {
+                audit.append(now, &self.secret, Event::Reloaded { consumer: name.clone() });
+            }
+            self.set_phase(st, Phase::RollingBack { since: now, reason, restored });
+            return Step::Progressed;
+        }
+        self.finish_rollback(now, st, audit, report, reason, restored)
+    }
+
+    /// Wait for every restored consumer to report healthy after the
+    /// rollback's reload, then delete the new key. A consumer that can't
+    /// show that holds the rotation with both keys alive.
+    #[allow(clippy::too_many_arguments)]
+    fn await_rollback(
+        &mut self,
+        now: u64,
+        st: &mut SecretState,
+        audit: &mut AuditLog,
+        report: &mut TickReport,
+        since: u64,
+        reason: String,
+        restored: Vec<String>,
+    ) -> Step {
+        let mut pending = Vec::new();
+        let mut broken = Vec::new();
+        for name in &restored {
+            match self.consumer(name).healthy(since) {
+                Ok(Health::Healthy) => {}
+                Ok(Health::Pending(_)) | Err(ProviderError::Transient(_)) => pending.push(name.clone()),
+                Ok(Health::Unhealthy(_)) | Err(_) => broken.push(name.clone()),
+            }
+        }
+        if !broken.is_empty() {
+            return self.hold(now, st, audit, report, HoldReason::RollbackIncomplete { failed: broken });
+        }
+        if !pending.is_empty() {
+            if now.saturating_sub(since) >= self.policy.verify_timeout_secs {
+                return self.hold(now, st, audit, report, HoldReason::RollbackIncomplete { failed: pending });
+            }
+            return Step::Waiting;
+        }
+        self.finish_rollback(now, st, audit, report, reason, restored)
+    }
+
+    fn finish_rollback(
+        &mut self,
+        now: u64,
+        st: &mut SecretState,
+        audit: &mut AuditLog,
+        report: &mut TickReport,
+        reason: String,
+        restored: Vec<String>,
+    ) -> Step {
+        let rot = st.in_flight.clone().expect("rotation in flight");
         // If this revoke fails, the census reports the orphan as foreign on
         // the next tick, so it can't linger unseen.
         let _ = self.issuer.revoke(&rot.new.key_id);

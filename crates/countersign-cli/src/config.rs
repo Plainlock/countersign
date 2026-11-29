@@ -68,6 +68,9 @@ pub enum IssuerConfig {
         /// Credential holding the provisioning (management) key.
         management_key: String,
         limit_usd: Option<f64>,
+        /// When the limit resets: "daily", "weekly" or "monthly". Unset, the
+        /// limit is a total for the key's whole life.
+        limit_reset: Option<String>,
         /// Optional dead-man's switch: each key expires this long after it
         /// was minted. Leave unset unless you mean it.
         expire_after: Option<String>,
@@ -211,6 +214,14 @@ impl SecretConfig {
         p.prove_new_key = self.prove_new_key;
         if p.prove_new_key && matches!(self.issuer, IssuerConfig::Supabase { .. }) {
             return Err("prove_new_key needs a usage meter, and Supabase has none".into());
+        }
+        if let IssuerConfig::Openrouter { limit_usd, limit_reset: Some(r), .. } = &self.issuer {
+            if !matches!(r.as_str(), "daily" | "weekly" | "monthly") {
+                return Err(format!("limit_reset must be daily, weekly or monthly, not {r:?}"));
+            }
+            if limit_usd.is_none() {
+                return Err("limit_reset needs limit_usd".into());
+            }
         }
         if p.quiet_secs == 0 || p.quiet_secs >= p.max_drain_secs {
             return Err("quiet must be above 0 and below max_drain".into());
@@ -392,6 +403,17 @@ var = "K"
 
         let supabase = "[secret.sb]\nprove_new_key = true\n[secret.sb.issuer]\nkind = \"supabase\"\ntoken = \"sb-token\"\nproject_ref = \"abcdefghijklmnop\"\n[secret.sb.store]\nkind = \"infisical\"\nclient_id = \"id\"\nclient_secret = \"infisical-secret\"\nproject_id = \"p\"\nenvironment = \"prod\"\nname = \"K\"\n[[secret.sb.consumer]]\nkind = \"file\"\npath = \"/tmp/x\"\n";
         assert!(Config::parse(supabase).unwrap_err().contains("usage meter"));
+    }
+
+    #[test]
+    fn limit_reset_is_checked() {
+        let with = |extra: &str| MIN.replace("management_key = \"openrouter-management\"", &format!("management_key = \"openrouter-management\"\n{extra}"));
+        let ok = Config::parse(&with("limit_usd = 50.0\nlimit_reset = \"monthly\"")).unwrap();
+        assert!(ok.secret["or"].policy().is_ok());
+        let bad = Config::parse(&with("limit_usd = 50.0\nlimit_reset = \"yearly\"")).unwrap_err();
+        assert!(bad.contains("daily, weekly or monthly"), "{bad}");
+        let alone = Config::parse(&with("limit_reset = \"weekly\"")).unwrap_err();
+        assert!(alone.contains("needs limit_usd"), "{alone}");
     }
 
     #[test]

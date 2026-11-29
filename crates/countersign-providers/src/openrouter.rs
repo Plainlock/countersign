@@ -32,6 +32,8 @@ pub struct OpenRouter<T: Transport> {
     management_key: SecretValue,
     /// Spend limit for each minted key, in USD. `None` for no limit.
     pub limit_usd: Option<f64>,
+    /// "daily", "weekly" or "monthly"; unset, the limit is lifetime.
+    pub limit_reset: Option<String>,
     /// Give each minted key an expiry this long after minting, as a
     /// dead-man's switch. Off by default: if Countersign stops for longer
     /// than this, production keys die.
@@ -46,7 +48,7 @@ fn unix_now() -> u64 {
 
 impl<T: Transport> OpenRouter<T> {
     pub fn new(t: T, management_key: SecretValue) -> Self {
-        Self { t, management_key, limit_usd: None, expire_after_secs: None, workspace_id: None, now: unix_now }
+        Self { t, management_key, limit_usd: None, limit_reset: None, expire_after_secs: None, workspace_id: None, now: unix_now }
     }
 
     pub fn with_clock(mut self, now: fn() -> u64) -> Self {
@@ -125,6 +127,9 @@ impl<T: Transport> Issuer for OpenRouter<T> {
         let mut body = json!({ "name": label, "include_byok_in_limit": true });
         if let Some(limit) = self.limit_usd {
             body["limit"] = json!(limit);
+            if let Some(reset) = &self.limit_reset {
+                body["limit_reset"] = json!(reset);
+            }
         }
         if let Some(after) = self.expire_after_secs {
             body["expires_at"] = json!(format_rfc3339((self.now)() + after));
@@ -212,6 +217,7 @@ mod tests {
         });
         let mut p = or(&fake);
         p.limit_usd = Some(25.0);
+        p.limit_reset = Some("monthly".into());
         p.expire_after_secs = Some(86_400);
         let m = p.mint("countersign/x/g1").unwrap();
         assert_eq!(m.key_id, KeyId("h1".into()));
@@ -222,6 +228,7 @@ mod tests {
         let b = r.body.as_ref().unwrap();
         assert_eq!(b["name"], "countersign/x/g1");
         assert_eq!(b["limit"], 25.0);
+        assert_eq!(b["limit_reset"], "monthly");
         assert_eq!(b["expires_at"], "2026-11-29T23:00:00Z");
     }
 

@@ -10,8 +10,10 @@ Description=Countersign: rotate API keys, revoke old ones on proof
 After=network-online.target
 Wants=network-online.target
 # Exit code 3 means a person needs to look (a hold, a foreign key, a
-# tripwire). Point this at whatever pages you.
-#OnFailure=countersign-alert.service
+# tripwire). countersign-alert logs it at crit and runs
+# /etc/countersign/alert-hook if there is one: point that at whatever pages
+# you. Without a hook, a hold only reaches the journal.
+OnFailure=countersign-alert.service
 
 [Service]
 Type=oneshot

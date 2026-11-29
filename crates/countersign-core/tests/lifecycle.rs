@@ -403,7 +403,7 @@ fn slow_deploy_is_waited_for_not_rolled_back() {
 }
 
 #[test]
-fn deploy_that_never_finishes_rolls_back_after_the_timeout_even_across_restarts() {
+fn deploy_that_never_finishes_rolls_back_then_holds_with_both_keys_alive() {
     let mut h = H::new(METER, policy());
     app(&h, "railway:myapp", |a| a.never_ready = true);
     h.tick();
@@ -411,11 +411,50 @@ fn deploy_that_never_finishes_rolls_back_after_the_timeout_even_across_restarts(
     // so rollback has to get the old value from the store's history.
     h.crash();
     h.run(25);
-    let reasons = rolled_back_reasons(&h);
-    assert_eq!(reasons.len(), 1);
-    assert!(reasons[0].contains("not healthy within 20m"), "{reasons:?}");
+    assert!(matches!(h.st.in_flight.as_ref().unwrap().phase, Phase::RollingBack { .. }));
+    assert!(h.w.borrow().apps.values().all(|a| a.stored.as_deref() == Some(h.initial.as_str())));
+    assert_eq!(h.current_value(), h.initial);
+    assert_eq!(alive(&h), 2, "the new key lives until the rollback deploy reports in");
+    // The rollback's own deploy never finishes either, so nobody can say
+    // which key the app runs on. Both stay alive for a human.
+    h.run(25);
+    match &h.st.in_flight.as_ref().unwrap().phase {
+        Phase::Held { reason: HoldReason::RollbackIncomplete { failed } } => {
+            assert_eq!(failed, &vec!["railway:myapp".to_string()]);
+        }
+        other => panic!("expected a rollback hold, got {other:?}"),
+    }
+    assert_eq!(alive(&h), 2);
+    assert!(rolled_back_reasons(&h).is_empty());
+    assert_eq!(h.w.borrow().rejected, 0);
+}
+
+#[test]
+fn rollback_waits_for_a_slow_redeploy_before_deleting_the_new_key() {
+    let mut h = H::new(METER, policy());
+    app(&h, "railway:myapp", |a| {
+        a.sick_on_new = true;
+        a.deploy_takes = 2;
+    });
+    // Three ticks to see the bad deploy fail, then the rollback's own
+    // deploy takes two more checks. The process exits in between.
+    for _ in 0..3 {
+        h.tick();
+        h.crash();
+        h.now += 5 * MIN;
+    }
+    assert!(matches!(h.st.in_flight.as_ref().unwrap().phase, Phase::RollingBack { .. }));
+    assert_eq!(h.current_value(), h.initial);
+    assert_eq!(alive(&h), 2);
+    h.tick();
+    assert!(matches!(h.st.in_flight.as_ref().unwrap().phase, Phase::RollingBack { .. }));
+    assert_eq!(alive(&h), 2);
+    h.now += 5 * MIN;
+    h.tick();
+    assert!(h.st.in_flight.is_none());
+    assert_eq!(rolled_back_reasons(&h).len(), 1);
+    assert_eq!(alive(&h), 1, "new key deleted once the old one was back");
     assert!(h.all_apps_on(&h.initial.clone()));
-    assert_eq!(alive(&h), 1, "new key deleted");
     assert_eq!(h.w.borrow().rejected, 0);
 }
 
@@ -646,6 +685,29 @@ fn rollback_restores_the_store_before_a_store_reader_reloads() {
     assert_eq!(loaded(&h, "trigger:daemon"), Some(h.initial.clone()), "daemon reloaded the old key, not the revoked new one");
     h.run(30);
     assert_eq!(h.w.borrow().rejected, 0);
+}
+
+#[test]
+fn rollback_keeps_the_new_key_when_the_daemon_cannot_reload_back() {
+    // The daemon moved to the new key; then the app broke and the rollback
+    // asked the daemon to reload again, and its reload script died (say,
+    // Infisical went down). It is still running on the new key.
+    let mut h = with_reader(policy());
+    app(&h, "railway:myapp", |a| a.sick_on_new = true);
+    app(&h, "trigger:daemon", |a| a.reloads_before_dying = Some(1));
+    h.run(30);
+    let new_key_value = loaded(&h, "trigger:daemon").unwrap();
+    assert_ne!(new_key_value, h.initial, "daemon is still on the new key");
+    match &h.st.in_flight.as_ref().unwrap().phase {
+        Phase::Held { reason: HoldReason::RollbackIncomplete { failed } } => {
+            assert_eq!(failed, &vec!["trigger:daemon".to_string()]);
+        }
+        other => panic!("expected a rollback hold, got {other:?}"),
+    }
+    assert!(h.w.borrow().key_alive(&new_key_value), "the daemon's key was not revoked under it");
+    assert!(h.w.borrow().key_alive(&h.initial));
+    assert!(rolled_back_reasons(&h).is_empty());
+    assert_eq!(h.w.borrow().rejected, 0, "no request failed");
 }
 
 #[test]

@@ -15,7 +15,8 @@ production.
 cargo build --release
 sudo install -m 0755 target/release/countersign /usr/local/bin/
 sudo install -m 0755 packaging/countersign-admin /usr/local/bin/
-sudo install -m 0644 packaging/systemd/countersign.{service,timer} /etc/systemd/system/
+sudo install -m 0644 packaging/systemd/countersign{,-alert}.service packaging/systemd/countersign.timer /etc/systemd/system/
+sudo install -D -m 0755 packaging/countersign-alert /usr/local/libexec/countersign-alert
 ```
 
 ## 2. Host keys
@@ -37,8 +38,13 @@ host has one), then delete the plaintext:
 for k in fingerprint-key audit-key; do
   sudo systemd-creds encrypt --name=$k /root/cs-keys/$k /etc/credstore.encrypted/$k
 done
-sudo shred -u /root/cs-keys/*
+sudo sh -c 'shred -u /root/cs-keys/* && rmdir /root/cs-keys'
 ```
+
+The `sh -c` matters: a plain `sudo shred -u /root/cs-keys/*` expands the
+glob as you, who can't read `/root`, so shred gets a literal `*` and the
+plaintext keys stay on disk. Check with `sudo ls /root/cs-keys` (it should
+be gone).
 
 ## 3. Provider credentials
 
@@ -54,8 +60,16 @@ least it needs:
   write.
 - **Supabase**: a fine-grained token that can manage API keys.
 
+Never put a value on a command line: it lands in shell history and in
+`ps` for anyone on the host. Read it at a hidden prompt and pipe it, as
+here (bash; `printf` is a builtin, so the value never becomes a process
+argument):
+
 ```sh
-printf %s 'the-value' | sudo systemd-creds encrypt --name=railway-token - /etc/credstore.encrypted/railway-token
+sudo -v   # so sudo doesn't prompt mid-pipe
+read -rs -p 'railway-token: ' v; echo
+printf %s "$v" | sudo systemd-creds encrypt --name=railway-token - /etc/credstore.encrypted/railway-token
+unset v
 ```
 
 Add a `LoadCredentialEncrypted=` line to `countersign.service` for each.
@@ -132,8 +146,16 @@ sudo countersign-admin status
 sudo countersign-admin audit verify --pubkey <the key you wrote down>
 ```
 
-Exit code 3 means a person needs to look. Wire `OnFailure=` in the service
-to whatever pages you.
+Exit code 3 means a person needs to look. The service's `OnFailure=` runs
+`countersign-alert`, which logs the run's last lines at crit and pipes
+them to `/etc/countersign/alert-hook` if it exists (owned by root, not
+writable by anyone else, or it's skipped). Make that hook reach you: a
+chat post, a mail, a pager. Without one, a hold only reaches the journal.
+Try it before you rely on it:
+
+```sh
+sudo systemctl start countersign-alert.service
+```
 
 - **Held: something unlisted has a copy.** The old key is still being used
   after every listed consumer moved off it. Find the copy and add it to the

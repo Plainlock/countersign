@@ -24,6 +24,7 @@ tripwire = "0"         # e.g. "24h" to cap and watch each retired key
 kind = "openrouter"
 management_key = "openrouter-management"
 limit_usd = 25.0
+limit_reset = "monthly" # unset: a total for the key's whole life
 # expire_after = "48h" # dead-man's switch; keys die if Countersign stops
 
 [secret.openrouter-myapp.store]

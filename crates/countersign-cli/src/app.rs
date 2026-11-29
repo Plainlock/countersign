@@ -107,9 +107,10 @@ pub struct Built {
 
 pub fn build(sc: &SecretConfig, creds: &Creds, net: &dyn Network) -> Result<Built, String> {
     let issuer: Box<dyn Issuer> = match &sc.issuer {
-        IssuerConfig::Openrouter { management_key, limit_usd, expire_after, workspace_id } => {
+        IssuerConfig::Openrouter { management_key, limit_usd, limit_reset, expire_after, workspace_id } => {
             let mut or = OpenRouter::new(net.pinned(&[openrouter::HOST]), creds.get(management_key)?);
             or.limit_usd = *limit_usd;
+            or.limit_reset = limit_reset.clone();
             or.expire_after_secs = expire_after.as_deref().map(parse_duration).transpose()?;
             or.workspace_id = workspace_id.clone();
             Box::new(or)
@@ -548,7 +549,10 @@ pub fn check(app: &App, net: &dyn Network) -> Out {
             match (sink.read_back(&fk), &want) {
                 (Ok(Some(fp)), Some(w)) if &fp == w => out.say(format!("{name}: {} matches the store", sink.name())),
                 (Ok(Some(fp)), _) => out.error(format!("{name}: {} holds {fp}, not what the store holds", sink.name())),
-                (Ok(None), _) => out.say(format!("{name}: {} is write-only or empty; can't compare", sink.name())),
+                (Ok(None), _) => out.say(format!(
+                    "{name}: {} can't be read back (write-only by design, or empty); nothing to compare, which is fine",
+                    sink.name()
+                )),
                 (Err(e), _) => out.error(format!("{name}: {}: {e}", sink.name())),
             }
         }
