@@ -1,0 +1,24 @@
+#!/bin/sh
+# Run any countersign command (init, status, resolve, check, burn...) in
+# the same sandbox, with the same state and credentials, as the timer.
+#
+#   sudo countersign-admin check
+#   sudo countersign-admin init openrouter-myapp
+set -eu
+unit=${COUNTERSIGN_UNIT:-/etc/systemd/system/countersign.service}
+creds=$(sed -n 's/^\(LoadCredentialEncrypted=[A-Za-z0-9._-]*\)[[:space:]]*$/--property=\1/p' "$unit")
+# shellcheck disable=SC2086 # one --property per credential, split on purpose
+exec systemd-run --pipe --wait --collect --quiet \
+  --property=DynamicUser=yes \
+  --property=StateDirectory=countersign \
+  --property=StateDirectoryMode=0700 \
+  --property=ConfigurationDirectory=countersign \
+  --property=UMask=0077 \
+  --property=MemorySwapMax=0 \
+  --property=LimitCORE=0 \
+  --property=NoNewPrivileges=yes \
+  --property=ProtectSystem=strict \
+  --property=ProtectHome=yes \
+  --property=PrivateTmp=yes \
+  $creds \
+  /usr/local/bin/countersign "$@"

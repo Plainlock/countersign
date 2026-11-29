@@ -1,0 +1,130 @@
+# Installing Countersign
+
+Countersign runs as a systemd timer on one Linux host you trust. Every 15
+minutes it runs `countersign tick`, which rotates whatever is due and moves
+in-flight rotations along.
+
+Set it up against **throwaway accounts first**: a test OpenRouter
+workspace, a test Infisical project, a test Railway service and a scratch
+GitHub repo. Run `check`, then a few rotations, and only then point it at
+production.
+
+## 1. Build and install
+
+```sh
+cargo build --release
+sudo install -m 0755 target/release/countersign /usr/local/bin/
+sudo install -m 0755 packaging/countersign-admin /usr/local/bin/
+sudo install -m 0644 packaging/systemd/countersign.{service,timer} /etc/systemd/system/
+```
+
+## 2. Host keys
+
+Two keys stay on this host and never leave it: one keys the fingerprints
+in state and the audit log, the other signs every audit entry.
+
+```sh
+sudo countersign keygen /root/cs-keys
+```
+
+Write down the audit public key it prints, somewhere off this host. It's
+how you'll know later that nobody rewrote the log.
+
+Encrypt both into systemd's credential store (bound to the TPM when the
+host has one), then delete the plaintext:
+
+```sh
+for k in fingerprint-key audit-key; do
+  sudo systemd-creds encrypt --name=$k /root/cs-keys/$k /etc/credstore.encrypted/$k
+done
+sudo shred -u /root/cs-keys/*
+```
+
+## 3. Provider credentials
+
+One file per credential, named as the config names it. Give each the
+least it needs:
+
+- **OpenRouter**: a provisioning (management) key. It can create and
+  delete keys but can't run inference.
+- **Infisical**: a machine identity with universal auth, allowed to read
+  and update the one secret path.
+- **Railway**: a project token for the one project.
+- **GitHub**: a fine-grained token for the one repo with Secrets: read and
+  write.
+- **Supabase**: a fine-grained token that can manage API keys.
+
+```sh
+printf %s 'the-value' | sudo systemd-creds encrypt --name=railway-token - /etc/credstore.encrypted/railway-token
+```
+
+Add a `LoadCredentialEncrypted=` line to `countersign.service` for each.
+
+## 4. Config, signed
+
+Copy `examples/config.toml` and fill in your ids. On the machine you trust
+(your laptop, not this host), sign it:
+
+```sh
+ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n countersign config.toml
+```
+
+Then on the host:
+
+```sh
+sudo install -d -m 0755 /etc/countersign
+sudo install -m 0644 config.toml config.toml.sig /etc/countersign/
+echo "you $(cat ~/.ssh/id_ed25519.pub)" | sudo tee /etc/countersign/allowed_signers
+```
+
+Every run checks the signature before it reads the config. Someone who
+gets write access to `/etc` can't point your keys somewhere else without
+your signing key. Re-sign after every edit.
+
+## 5. Check, adopt, start
+
+```sh
+sudo countersign-admin check                 # read-only: reaches every provider
+sudo countersign-admin init openrouter-myapp  # adopt the key that's live today
+sudo systemctl enable --now countersign.timer
+```
+
+`init` finds which issuer key is live by asking the issuer. If it can't
+tell, give it the id from the dashboard: `init openrouter-myapp --key-id
+HASH`.
+
+The first rotation runs one `every` after `init`. To watch one now:
+
+```sh
+sudo countersign-admin rotate openrouter-myapp
+journalctl -u countersign -f
+```
+
+## Day to day
+
+```sh
+sudo countersign-admin status
+sudo countersign-admin audit verify --pubkey <the key you wrote down>
+```
+
+Exit code 3 means a person needs to look. Wire `OnFailure=` in the service
+to whatever pages you.
+
+- **Held: something unlisted has a copy.** The old key is still being used
+  after every listed consumer moved off it. Find the copy and add it to the
+  config, then `resolve SECRET --drain` to watch the meter again. Or cut it
+  off with `resolve SECRET --revoke`.
+- **Foreign key.** The issuer lists a key Countersign didn't mint. If you
+  didn't make it, someone with your management access did.
+- **Tripwire fired.** A retired key was used. It's revoked, and the live
+  key was burned in the same run.
+- **Leak.** `countersign-admin burn SECRET` (or `--all`) rotates now and
+  revokes the old key as soon as the new one is live, without waiting for
+  the drain.
+
+## Not covered yet
+
+- macOS (launchd) and Windows.
+- Railway's GraphQL shapes and Infisical's old-version reads are taken from
+  their docs and checked only against fixtures. `check` and a rotation
+  against a throwaway project are the real test.

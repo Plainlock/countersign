@@ -1,0 +1,194 @@
+# Countersign: design
+
+Status: v0.1 built, Nov 28, 2026. Engine, signed config, signed audit log, six providers, the CLI and systemd units, with 82 tests. Not yet run against a live account; see Known imperfections.
+
+## The one idea: revoke on proof
+
+Every rotation tool rotates on a calendar and revokes on faith. It mints a new key, pushes it where it was told to, waits some fixed time, and deletes the old key. If something it wasn't told about still holds the old key, that thing breaks. Fear of that outage is one of the big reasons teams don't rotate at all (GitGuardian found that more than 64% of secrets valid in 2022 were still valid in January 2026).
+
+Countersign retires the old key only when the issuer's own records say nothing uses it any more. Trust the meter, not the calendar.
+
+1. **Drain on the meter.** After every known consumer is on the new key and healthy, Countersign watches the old key's per-key usage counter at the issuer. The old key is revoked only after that counter stays flat for a quiet window (30 minutes by default).
+2. **A key that won't go quiet is a finding.** If the old key keeps being used after every listed consumer moved off it, some copy exists that nobody wrote down: a laptop `.env`, a staging box, a CI fork. Countersign holds the rotation, keeps the old key alive so nothing breaks, and raises an alarm. Every rotation doubles as a sweep for scattered copies, which is exactly the sprawl ARTEX-style attackers harvest.
+3. **Census.** Each run lists every key on the issuer account and alarms once on any key Countersign didn't mint. A key someone made by hand, or an attacker made after getting in, shows up within 15 minutes.
+4. **Tripwire (optional).** After the drain, instead of deleting the old key, Countersign caps its spend near zero and watches it for a window (48 hours, say). A retired key has no legitimate users. Any use at all means it was stolen: Countersign revokes it and burns the live key too.
+
+Everything else (scheduling, staging, rollback, audit) is what a careful rotation tool should do anyway. Those four are the reason to use this one.
+
+## Why not just Infisical
+
+Infisical already rotates about 30 providers, including OpenRouter and Supabase. Three gaps:
+
+- Rotation is a paid feature (Pro, about $20 per identity per month billed annually). Secret syncs are on the free tier.
+- Its rotation docs show no check that consumers picked up the new value and no look at old-key usage before revoking. Dual-phase rotation revokes the old key on the next cycle, on a timer.
+- It doesn't look for keys it didn't create.
+
+So Countersign complements Infisical rather than replacing it. Infisical stays the store of record (and its free syncs keep working). Countersign mints, stages, proves, and revokes. A small team that wants rotation without the Pro tier, and wants proof before revoke, gets both.
+
+Vault's dynamic secrets beat rotation wherever the backend supports them (databases, cloud IAM), and Countersign shouldn't compete there. Only Infisical was compared closely; Doppler and Vault weren't checked at the same depth.
+
+## What the threat research says
+
+- **ARTEX vectors** (StepSecurity, Sophos): leaked client secrets in public repos, dev or default credentials on internet-facing staging that also work in prod, and long-lived tokens. StepSecurity traced one chain from a GitHub search to Azure Key Vault theft in about five minutes. Their advice: rotate anything ever committed or logged, use OIDC for CI, and put an expiry on every token. Sophos adds: review credential additions since September 2026. StepSecurity also reports backdoored "successor" Docker images.
+- **Speed of abuse** (Unit 42, Oct 2023): AWS keys pushed to public GitHub were used within five minutes.
+- **Scale** (GitGuardian, State of Secrets Sprawl 2026): 28.65 million new secrets on public GitHub in 2025, up 34%. Secrets for AI services up 81%. Commits made with AI coding assistants leaked at about twice the baseline rate.
+- **Why rotation fails** (GitGuardian, "hidden challenges"): unknown dependencies, fear of downtime, the old credential staying valid, and rollback to old code that carries the old key.
+
+Short-lived keys shrink the window. They don't close it: a key valid for 12 hours is still valid for 12 hours. That's why burn mode and leak triggers matter as much as the schedule.
+
+## How a rotation runs
+
+A systemd timer runs `countersign tick` every 15 minutes. Each run does a census, starts a rotation if one is due, and pushes any in-flight rotation as far as it can go without waiting. Then it exits.
+
+1. **Mint** a new key at the issuer, labelled `countersign/<secret>/g<generation>`.
+2. **Stage**: write the new value to every sink (Railway, GitHub Actions, a file), then to the store (Infisical) last. After each write, read it back and compare fingerprints where the platform allows it.
+3. **Reload** each consumer (redeploy, restart).
+4. **Verify.** Each consumer reports healthy, pending or unhealthy. A Railway redeploy is pending while it builds, so a slow build is waited for across runs rather than rolled back; anything still pending after `verify_timeout` (20 minutes) rolls back. Once nothing is pending, the smoke checks (`[[check]]` URLs) run against the app itself. From here the new value is dropped from memory.
+5. **Drain**: watch the old key's usage meter until it's flat for the quiet window. The meter is a counter plus a last-used time: OpenRouter's counter is spend, which free models don't move, so `last_used_at` catches those. Issuers with no meter get a blind grace period instead, and the audit log says so.
+6. **Tripwire** (optional): cap the old key near zero and watch it.
+7. **Revoke** the old key. The audit entry records which proof justified it.
+
+**Rollback.** Any failure before the drain rolls back: the old value goes back to every consumer that was written, consumers are reloaded only if they had been, and the new key is revoked. The old value comes from memory, or from the store, which still holds it because the store is written last (or holds it as its previous version). A write that was refused (403) is known not to have landed and isn't restored. A write that timed out may have landed, so it is restored. If any restore fails, Countersign holds with both keys alive rather than guess.
+
+**Crashes.** State is saved after every step, and the audit log with it. The new value is never written to disk. Just before a mint, state records the label it's about to use; if the run dies before the key is recorded (or the mint call timed out but went through), the next run finds that key by its label and deletes it, since it was never delivered anywhere. If a run dies mid-staging, the next run can't finish staging, so it restores every consumer that can't show it still holds the old key, deletes the new key, and retries after the backoff. A crash during the drain resumes from state alone, because draining needs only key ids. A revoke that fails is retried every run until it lands.
+
+**Drift.** Before starting, Countersign checks the store still holds the key it thinks is current. If someone changed it by hand, it refuses to start and mints nothing.
+
+**Burn.** `countersign burn <name>` rotates now and revokes the old key as soon as the new one is verified, skipping the drain. `burn --all` does every secret in priority order. A fired tripwire burns the live key in the same run. (`--hard`, revoking before staging for a confirmed leak, is planned for v0.2.)
+
+### Default policy
+
+| Setting | Default | Meaning |
+|---|---|---|
+| every | 12h | Time between rotations |
+| quiet | 30m | How long the old key's meter must stay flat |
+| max_drain | 6h | Hold and alarm if it hasn't gone quiet by then |
+| blind_grace | 2h | Wait before revoking when the issuer has no meter |
+| tripwire | off | Cap and watch the retired key for this long |
+| retry | 30m | Backoff after a rollback |
+| verify_timeout | 20m | Roll back if deploys aren't live and healthy by then |
+
+### Config
+
+`examples/config.toml` is a full, commented example; a test parses it so it can't drift. In short: one `[secret.NAME]` table per key, with an `issuer`, a `store`, one or more `[[consumer]]` tables and optional `[[check]]` URLs. Credential fields name files in the credentials directory and never hold values; a field that looks like a pasted key is refused.
+
+## Providers
+
+Issuers mint and revoke. Consumers hold values. The store is the one consumer that also remembers values, so it is the source for rollback.
+
+### Issuers
+
+| Issuer | Mint by API | Per-key usage meter | Cap | Revoke | Notes |
+|---|---|---|---|---|---|
+| OpenRouter | Yes | Spend plus last-used time | Yes (spend limit) | Yes | The best fit. Management keys are made on the dashboard only. The tripwire caps a retired key one cent above its lifetime spend, so a thief's first call succeeds and shows on the meter. Meter lag, and whether a refused call moves `last_used_at`, are unverified. |
+| Supabase secret keys | Yes | No | No | Yes, irreversible | Several keys can coexist. Blind grace only. |
+| xAI | Yes | Unverified | Disable, expiry | Yes | Has its own rotate endpoint. |
+| Anthropic | No, Console only | Unverified | Set inactive | Archive | Minting needs a human; Countersign can still stage, drain and retire. |
+| Google API keys | Yes | Unverified | No | Soft delete (can be undone for 30 days) | Whether AI Studio Gemini keys are covered is unverified. |
+| Neon | Password reset | No | No | n/a | One password per role, so rotate between two roles. |
+
+### Consumers
+
+| Consumer | Write | Read back | Reload | Notes |
+|---|---|---|---|---|
+| Infisical (store) | Yes | Yes | n/a | Version history gives the previous value for rollback (asking for a version by number is unverified; if it doesn't work, rollback after a crash holds instead of guessing). A write sent to an approval policy counts as refused. |
+| Railway | Yes | Yes | Redeploy the current deployment | Writes skip deploys; reload redeploys once; health follows that deployment until it's live. Needs a healthcheck for zero downtime. The GraphQL shapes are from the docs and community schema dumps, unverified against a live project. Sealed variables likely can't be read back (unverified). |
+| GitHub Actions secrets | Yes (sealed box) | No | Next workflow run | Write-only by design. |
+| Local file | Yes | Yes | None; use a systemd path unit | A whole file or one `VAR=value` line in an env file. Atomic write, mode 0600. Values that could break out of an env line are refused. |
+| Vercel | Later | Unverified | Redeploy | v0.2. |
+
+## The tool's own threat model
+
+Countersign can mint keys for every service it manages, which makes it the best single target on the machine. The design assumes attackers will go for it.
+
+- **No listener.** A one-shot process started by a timer. There is no port to scan.
+- **Root credentials sealed to the TPM** with systemd-creds (`LoadCredentialEncrypted=`). They decrypt only on that host, only for that unit. A copied disk is useless.
+- **Process hardening.** systemd sandboxing (dynamic user, no new privileges, read-only system, no capabilities, a system call filter, restricted address families) and `MemorySwapMax=0` so keys never reach swap. In process: secret types that zero themselves on drop, HTTP bodies zeroed too, the process marked non-dumpable, core dumps off, umask 077. No `mlockall`: with systemd's default memory-lock limit it can make later allocations fail mid-rotation, which is worse than the swap it prevents.
+- **No secret values at rest.** State and audit hold key ids and keyed fingerprints (HMAC-SHA256, truncated to 128 bits, prefix `hm1:`). Stealing them gets you nothing to replay.
+- **Egress pinning.** Each provider gets its own transport that refuses any host but its own, over HTTPS only. Redirects are never followed, proxies from the environment are ignored, and errors keep only a status and a short message, never a response body.
+- **Signed config.** Every run checks `config.toml.sig` (from `ssh-keygen -Y sign -n countersign`) against `allowed_signers` before reading a byte of the config. Without this, an attacker who can edit one file adds a consumer that receives every new key forever. Consumer destinations are typed (a Railway service, an Infisical path), never arbitrary URLs. The checker is tested against a signature made by ssh-keygen. ed25519 keys only in v0.1.
+- **Tamper-evident audit.** Each entry hashes the one before it and is signed with an ed25519 key sealed with systemd-creds. State records the last entry's hash, so cutting entries off the end is caught too. Every run checks every signature before it does anything, and prints each new entry's hash to the journal, which keeps a copy off the state disk. `audit verify --pubkey` checks the log against the public key you wrote down at setup, which also catches a log re-signed with a new key.
+- **Supply chain.** Synchronous HTTP (ureq with rustls), no async runtime, few dependencies, no SSH library (the signature format is parsed in about 150 lines). cargo-deny in CI and signed releases come with publishing. No Docker image as the main distribution, given ARTEX's backdoored image.
+
+Not defended: root on the runner host during a run, or a compromised issuer account. The census and tripwire make the second visible; nothing local fixes it.
+
+## Runner
+
+The runner host runs a systemd timer every 15 minutes. GitHub Actions isn't the primary runner for two reasons: scheduled workflows in public repos are switched off after 60 days without activity, so rotation would stop silently, and GitHub secrets are themselves what ARTEX goes after. If the host is off, keys simply stop rotating. Nothing breaks, and the next run catches up.
+
+## Leak triggers
+
+Countersign polls GitHub's secret scanning alerts (no inbound webhook, so still no listener). When an alert's secret matches a managed key's fingerprint, it burns that exact secret. Private repos need GitHub's paid Secret Protection for these alerts.
+
+## Better options than rotating
+
+Rotation is the fallback for keys that have to be long-lived. Where a better pattern exists, use it.
+
+- **GitHub:** use GitHub App installation tokens (they expire after an hour) instead of personal access tokens. There's no documented API to create fine-grained PATs, so they can't be rotated cleanly anyway. Countersign can broker App tokens in v0.2.
+- **CI:** use OIDC federation to cloud providers instead of stored keys.
+- **Apps:** fetch secrets at runtime instead of baking them into env vars. Then a rotation needs no redeploy. A small client crate is planned for v0.3.
+
+## Rust or Go
+
+Recommendation: **Rust**.
+
+- The tool holds every key, so memory hygiene matters more than usual. Rust drops and zeroes secrets deterministically. Go's `runtime/secret` (Go 1.26) is behind a GOEXPERIMENT flag, Linux amd64/arm64 only, doesn't cover globals or new goroutines, and erases heap memory only after the garbage collector notices.
+- The provider APIs are plain REST. Go's SDK advantage is small here.
+
+What Go would buy: a bigger pool of security-tooling contributors (Vault, Infisical's CLI, external-secrets, Gitleaks and TruffleHog are all Go), and faster builds. ARTEX being written in Go isn't a reason either way. To get contributors anyway, v0.3 adds an exec-plugin protocol (JSON over stdin) so a provider can be written in any language. Plugins are treated as trusted code.
+
+## Known imperfections
+
+These are documented rather than engineered away.
+
+- Issuers with no usage meter get blind revocation. A forgotten copy there is found only when it breaks.
+- One runner. If the runner host is down, rotation pauses. Optional provider-side expiry would force the issue but is off by default because it turns a paused runner into an outage.
+- TPM sealing ties the root credentials to one machine. Disaster recovery needs a written runbook (re-seal on new hardware from the issuers' dashboards).
+- Every rotation redeploys consumers that read env vars. Runtime fetch removes this.
+- `init` must adopt each existing key. If the issuer can't say which key id matches the stored value, `init` asks.
+- Several secrets on one issuer account share a list of known keys, so the census doesn't flag each other's. If the issuer lists the management key itself, add it to `ignore_keys`.
+- Not yet run against live accounts. Railway's GraphQL shapes, Infisical's reads by version number, and how fast OpenRouter's meter moves are taken from docs and checked against fixtures only. `countersign check` and one rotation against throwaway accounts are the real test.
+- Linux and systemd only. macOS would need a launchd job.
+- Config signatures must come from an ed25519 key. Security-key (`sk-ssh-ed25519`) signatures, which would make every config change need a hardware tap, are a good v0.2 addition.
+
+## Phases
+
+- **v0.1 (built):** engine, signed config, signed audit, OpenRouter and Supabase issuers, Infisical, Railway, GitHub Actions and local file consumers, smoke checks, systemd units, docs, fixture tests for every provider and whole runs against a fake cloud.
+- **v0.2:** xAI, Google, Neon (alternating roles), Vercel, GitHub App token broker, leak triggers, `burn --hard`, security-key config signatures, launchd.
+- **v0.3:** exec plugins, a runtime-fetch client crate.
+
+## v0.1 status
+
+- Three crates: `countersign-core` (engine, state, ledger, signed audit log, mock world), `countersign-providers` (the six providers and the pinned HTTP layer) and `countersign` (config, signature check, commands, demo).
+- 82 tests pass, clippy clean:
+  - 27 engine rotations against the mock world, including slow and never-finishing deploys, free-model traffic, mint timeouts, crashes at every step, failed revokes, holds resolved by hand and store drift.
+  - 29 provider tests against fixture responses, each checking the requests it sends as well as how it reads the answers.
+  - 7 whole runs of the real CLI code against a fake cloud: a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file; a crashed deploy that rolls back; a stray copy that holds; a burn; a hand-made key the census catches; a tampered config and a tampered audit log; and a `check` that writes nothing. Each asserts that no request hit a dead key and no secret reached disk.
+  - 19 unit tests for fingerprints, the signed audit chain, the config format and the signature check (one against a signature made by `ssh-keygen`).
+- Commands: `check`, `init`, `tick`, `rotate`, `burn`, `status`, `resolve`, `audit verify`, `audit-pubkey`, `keygen`, `demo`.
+
+## Sources
+
+- StepSecurity, ARTEX AI pentesting tool and leaked secrets: https://www.stepsecurity.io/blog/artex-ai-pentesting-tool-attackers-leaked-secrets
+- Sophos, ARTEX attackers apply agentic AI: https://www.sophos.com/en-us/blog/artex-attackers-apply-agentic-ai
+- Unit 42, exposed IAM keys and cryptojacking: https://unit42.paloaltonetworks.com/malicious-operations-of-exposed-iam-keys-cryptojacking
+- GitGuardian, State of Secrets Sprawl 2026: https://blog.gitguardian.com/the-state-of-secrets-sprawl-2026/
+- GitGuardian, the hidden challenges of automating secrets rotation: https://blog.gitguardian.com/the-hidden-challenges-of-automating-secrets-rotation/
+- Infisical, secret rotation overview: https://infisical.com/docs/documentation/platform/secret-rotation/overview
+- Infisical, OpenRouter rotation: https://infisical.com/docs/documentation/platform/secret-rotation/openrouter-api-key
+- Infisical pricing: https://infisical.com/pricing
+- OpenRouter, management API keys: https://openrouter.ai/docs/guides/overview/auth/management-api-keys
+- OpenRouter, API key rotation: https://openrouter.ai/docs/guides/guides/api-key-rotation
+- Supabase, API keys: https://supabase.com/docs/guides/api/api-keys
+- Supabase, rotating leaked API keys: https://supabase.com/docs/guides/security/rotate-leaked-api-keys
+- xAI, management API: https://docs.x.ai/developers/rest-api-reference/management
+- Anthropic, Admin API keys: https://platform.claude.com/docs/en/manage-claude/admin-api-keys.md
+- Google Cloud, creating and managing API keys: https://docs.cloud.google.com/api-keys/docs/create-manage-api-keys
+- Railway, managing variables through the API: https://docs.railway.com/integrations/api/manage-variables
+- Railway, managing deployments through the API: https://docs.railway.com/integrations/api/manage-deployments
+- GitHub, Actions secrets REST API: https://docs.github.com/en/rest/actions/secrets
+- GitHub, generating an installation access token: https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app
+- GitHub, secret scanning REST API: https://docs.github.com/en/rest/secret-scanning/secret-scanning
+- GitHub, disabling and enabling workflows: https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows
+- Go, runtime/secret: https://pkg.go.dev/runtime/secret
+- systemd-creds: https://www.freedesktop.org/software/systemd/man/255/systemd-creds.html

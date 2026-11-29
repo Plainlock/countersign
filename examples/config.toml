@@ -1,0 +1,69 @@
+# Countersign config. Holds no secrets: every credential field names a
+# file in the credentials directory (systemd's $CREDENTIALS_DIRECTORY).
+#
+# Sign it on a machine you trust after every edit, and copy the .sig next
+# to it. Countersign refuses to run on an unsigned or edited config:
+#
+#   ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n countersign config.toml
+
+[settings]
+state_dir = "/var/lib/countersign"
+
+[secret.openrouter-myapp]
+# Lower runs first in `tick` and `burn --all`.
+priority = 1
+every = "12h"          # rotate this often
+quiet = "30m"          # the old key's meter must stay flat this long
+max_drain = "6h"       # still in use after this long: hold and alarm
+verify_timeout = "20m" # deploys not live by then: roll back
+tripwire = "0"         # e.g. "24h" to cap and watch each retired key
+# ignore_keys = ["<hash of a key the census should never report>"]
+
+[secret.openrouter-myapp.issuer]
+kind = "openrouter"
+management_key = "openrouter-management"
+limit_usd = 25.0
+# expire_after = "48h" # dead-man's switch; keys die if Countersign stops
+
+[secret.openrouter-myapp.store]
+kind = "infisical"
+client_id = "00000000-0000-0000-0000-000000000000"
+client_secret = "infisical-secret"
+project_id = "00000000-0000-0000-0000-000000000000"
+environment = "prod"
+path = "/myapp"
+name = "OPENROUTER_API_KEY"
+
+[[secret.openrouter-myapp.consumer]]
+kind = "railway"
+name = "railway:myapp"
+token = "railway-token"
+token_kind = "project"
+project_id = "00000000-0000-0000-0000-000000000000"
+environment_id = "00000000-0000-0000-0000-000000000000"
+service_id = "00000000-0000-0000-0000-000000000000"
+variable = "OPENROUTER_API_KEY"
+
+[[secret.openrouter-myapp.consumer]]
+kind = "github"
+token = "github-token"
+owner = "your-org"
+repo = "your-repo"
+# environment = "production"
+name = "OPENROUTER_API_KEY"
+
+# Asked after every deploy is live. A failure rolls back while the old
+# key still works.
+[[secret.openrouter-myapp.check]]
+url = "https://your-app.example/health"
+status = 200
+
+# A Supabase secret key: no usage meter, so the old one is revoked after
+# blind_grace instead of on proof. List every consumer.
+# [secret.supabase-myapp]
+# blind_grace = "2h"
+# [secret.supabase-myapp.issuer]
+# kind = "supabase"
+# token = "supabase-token"
+# project_ref = "abcdefghijklmnopqrst"
+# ...

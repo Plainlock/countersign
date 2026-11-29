@@ -1,0 +1,104 @@
+# Countersign
+
+Rotate API keys on a schedule, and revoke the old key only when the issuer's own usage meter proves nothing still uses it.
+
+> Status: v0.1. Built and tested against fixtures and a fake cloud, not yet against live accounts. Try it on throwaway keys first; see [What isn't verified yet](#what-isnt-verified-yet).
+
+## Why
+
+Rotation tools rotate on a calendar and revoke on faith. Anything they weren't told about breaks when the old key dies, so most teams don't rotate at all, and a leaked key stays good for months. Leaked keys and long-lived tokens are among the main ways in for the current wave of agent-driven breaches.
+
+Countersign revokes on proof:
+
+- **Drain on the meter.** The old key is revoked only after the issuer's own per-key usage (spend and last-used time) stays flat for a quiet window.
+- **A key that won't go quiet is a finding.** Something nobody listed still has a copy. The rotation holds, nothing breaks, and you get an alarm.
+- **Census.** Every run lists the issuer's keys and flags any Countersign didn't mint.
+- **Tripwire.** Optionally, the retired key is capped a cent above what it has already spent and watched. Any use means it was stolen: it's revoked and the live key is burned too.
+
+The things that could turn it into a weapon are locked down too:
+
+- The config is checked against your SSH signature on every run, so nobody can quietly add a destination that receives every new key.
+- State and the audit log hold key ids and keyed fingerprints, never secret values.
+- Every audit entry is hash-chained and signed, and every run checks the whole log before it does anything.
+- Each provider can only talk to its own hosts, over HTTPS, with no redirects.
+
+## How a rotation goes
+
+1. Mint a new key at the issuer.
+2. Stage it: every consumer first, then the store, each read back to check it landed.
+3. Reload (a Railway redeploy, say) and wait until each consumer is live and healthy, then run your smoke checks. A failure anywhere rolls back to the old key.
+4. Drain: watch the old key's meter until it's quiet.
+5. Revoke the old key.
+
+State is saved after every step, so a crash at any point resumes or rolls back cleanly on the next run.
+
+## Providers in v0.1
+
+- **Issuers:** OpenRouter (spend meter, tripwire), Supabase secret keys (no per-key meter, so a fixed grace period).
+- **Store:** Infisical.
+- **Consumers:** Railway service variables, GitHub Actions secrets (repository or environment), and local files (a raw key file or one line of an env file).
+- **Checks:** any HTTPS URL that should answer with an expected status.
+
+## Try it
+
+```sh
+cargo run -p countersign -- demo
+```
+
+Two simulated rotations against an in-memory world: one clean, and one where a forgotten `.env` still holds the old key.
+
+To run it for real, follow [docs/install.md](docs/install.md): build, make the two host keys, encrypt your provider tokens with `systemd-creds`, sign the config, `countersign-admin check`, `countersign-admin init`, then enable the timer. [examples/config.toml](examples/config.toml) is a full, commented config.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `check` | Read-only: can every provider be reached with the credentials given? |
+| `init NAME [--key-id ID]` | Adopt the key that's live now (`--key-id` picks it if the issuer has several). |
+| `tick` | One pass over every secret: rotate what's due, move drains along. The timer runs this every 15 minutes. |
+| `rotate NAME` | Rotate now. |
+| `burn NAME... \| --all` | Rotate now and revoke the old key as soon as the new one is live. |
+| `status` | Where each secret stands. |
+| `resolve NAME --revoke \| --drain \| --rolled-back` | Settle a held rotation once you've found the stray copy. |
+| `audit verify [--pubkey HEX]` | Check every entry's chain link and signature. |
+| `keygen DIR`, `audit-pubkey` | Make the host keys; print the audit public key to write down. |
+
+Exit code 3 means a person needs to look: an alarm, a hold, or a rollback.
+
+## Tests
+
+```sh
+cargo test --workspace
+```
+
+82 tests:
+
+- 39 in the engine: fingerprints, the signed audit chain, and 27 whole rotations against a mock world, covering stray copies, tripwires, free-model traffic, slow and failed deploys, mint timeouts, crashes at every step, failed revokes and store drift.
+- 29 provider tests against fixture responses, checking the requests each provider sends as well as how it reads the answers.
+- 14 for the CLI: the config format, the SSH signature check (including a signature made by `ssh-keygen`), and 7 whole runs of the real code against a fake cloud, from a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file, to a tampered config and audit log.
+
+Most assert that no request ever hit a dead key and no secret value reached disk.
+
+## What isn't verified yet
+
+- Railway's GraphQL shapes come from its docs and community schema dumps.
+- Infisical's read of a previous secret version is used only for rollback after a crash; if it doesn't work, the rotation holds instead of guessing.
+- How quickly OpenRouter's meter moves, and whether a refused call moves `last_used_at`.
+
+`countersign check` plus one rotation against throwaway accounts will settle all three.
+
+Linux with systemd only for now. Config signatures need an ed25519 SSH key.
+
+## Layout
+
+- `crates/countersign-core`: provider traits, the rotation engine, persisted state, the ledger, the signed audit log, and the mock world.
+- `crates/countersign-providers`: the six providers and the pinned HTTP layer.
+- `crates/countersign-cli`: the `countersign` binary: config, signature check, commands and the demo.
+- `packaging/`: systemd service and timer, and `countersign-admin` for running commands in the same sandbox.
+- `docs/design.md`: the design, threat model, provider research and plan. `docs/install.md`: setup.
+
+## License
+
+Licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+
+Unless you say otherwise, any contribution you submit is dual licensed the same way, with no additional terms.

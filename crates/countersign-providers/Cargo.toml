@@ -1,0 +1,21 @@
+[package]
+name = "countersign-providers"
+description = "Issuers and consumers for Countersign: OpenRouter, Supabase, Infisical, Railway, GitHub Actions, files."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+countersign-core = { path = "../countersign-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+base64.workspace = true
+crypto_box.workspace = true
+rand_core.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zeroize.workspace = true
