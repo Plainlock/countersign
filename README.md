@@ -26,7 +26,7 @@ The things that could turn it into a weapon are locked down too:
 
 1. Mint a new key at the issuer.
 2. Stage it: every consumer first, then the store, each read back to check it landed.
-3. Reload (a Railway redeploy, say) and wait until each consumer is live and healthy, then run your smoke checks. A failure anywhere rolls back to the old key.
+3. Reload (a Railway redeploy, say) and wait until each consumer is live and healthy, then run your smoke checks. With `prove_new_key`, also wait for the new key's own meter to show it's in use. A failure anywhere rolls back to the old key.
 4. Drain: watch the old key's meter until it's quiet.
 5. Revoke the old key.
 
@@ -36,7 +36,7 @@ State is saved after every step, so a crash at any point resumes or rolls back c
 
 - **Issuers:** OpenRouter (spend meter, tripwire), Supabase secret keys (no per-key meter, so a fixed grace period).
 - **Store:** Infisical.
-- **Consumers:** Railway service variables, GitHub Actions secrets (repository or environment), and local files (a raw key file or one line of an env file).
+- **Consumers:** Railway service variables, GitHub Actions secrets (repository or environment), local files (a raw key file or one line of an env file), and trigger files for a workload that reloads itself from the store.
 - **Checks:** any HTTPS URL that should answer with an expected status.
 
 ## Try it
@@ -71,11 +71,11 @@ Exit code 3 means a person needs to look: an alarm, a hold, or a rollback.
 cargo test --workspace
 ```
 
-82 tests:
+92 tests:
 
-- 39 in the engine: fingerprints, the signed audit chain, and 27 whole rotations against a mock world, covering stray copies, tripwires, free-model traffic, slow and failed deploys, mint timeouts, crashes at every step, failed revokes and store drift.
-- 29 provider tests against fixture responses, checking the requests each provider sends as well as how it reads the answers.
-- 14 for the CLI: the config format, the SSH signature check (including a signature made by `ssh-keygen`), and 7 whole runs of the real code against a fake cloud, from a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file, to a tampered config and audit log.
+- 44 in the engine: fingerprints, the signed audit chain, and 32 whole rotations against a mock world, covering stray copies, tripwires, free-model traffic, slow and failed deploys, a reload that reports success but changes nothing, mint timeouts, crashes at every step, failed revokes and store drift.
+- 33 provider tests against fixture responses, checking the requests each provider sends as well as how it reads the answers.
+- 15 for the CLI: the config format, the SSH signature check (including a signature made by `ssh-keygen`), and 7 whole runs of the real code against a fake cloud, from a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file, to a tampered config and audit log.
 
 Most assert that no request ever hit a dead key and no secret value reached disk.
 
@@ -92,7 +92,7 @@ Linux with systemd only for now. Config signatures need an ed25519 SSH key.
 ## Layout
 
 - `crates/countersign-core`: provider traits, the rotation engine, persisted state, the ledger, the signed audit log, and the mock world.
-- `crates/countersign-providers`: the six providers and the pinned HTTP layer.
+- `crates/countersign-providers`: the seven providers and the pinned HTTP layer.
 - `crates/countersign-cli`: the `countersign` binary: config, signature check, commands and the demo.
 - `packaging/`: systemd service and timer, and `countersign-admin` for running commands in the same sandbox.
 - `docs/design.md`: the design, threat model, provider research and plan. `docs/install.md`: setup.

@@ -27,6 +27,7 @@ fn policy() -> Policy {
         tripwire_secs: 0,
         retry_secs: 30 * MIN,
         verify_timeout_secs: 20 * MIN,
+        prove_new_key: false,
     }
 }
 
@@ -587,4 +588,99 @@ fn rotate_now_ignores_the_schedule() {
     assert!(report.started);
     h.run(3 * 60);
     assert_eq!(h.st.generation, 2);
+}
+
+/// A daemon that reads its key from the store on reload, next to the
+/// usual two apps.
+fn with_reader(policy: Policy) -> H {
+    reader_world(policy, true)
+}
+
+/// `apps: false` leaves the daemon as the only thing using the key.
+fn reader_world(policy: Policy, apps: bool) -> H {
+    use countersign_core::mock::MockStoreReader;
+    let mut h = H::new(METER, policy.clone());
+    let initial = h.initial.clone();
+    if !apps {
+        h.w.borrow_mut().apps.clear();
+    }
+    h.w.borrow_mut().add_app("trigger:daemon", &initial, false);
+    let w = h.w.clone();
+    let names: &[(&str, bool)] = if apps { &APPS } else { &[] };
+    let mut sinks: Vec<Box<dyn Consumer>> =
+        names.iter().map(|(n, _)| Box::new(MockSink::new(w.clone(), n)) as Box<dyn Consumer>).collect();
+    sinks.push(Box::new(MockStoreReader::new(w.clone(), "trigger:daemon")));
+    h.engine = Engine::new(
+        "openrouter-myapp",
+        Box::new(MockIssuer::new(w.clone(), METER)),
+        Box::new(MockStore::new(w.clone(), "infisical:/myapp/prod")),
+        sinks,
+        fk(),
+        policy,
+    );
+    h
+}
+
+fn loaded(h: &H, name: &str) -> Option<String> {
+    h.w.borrow().apps[name].loaded.clone()
+}
+
+#[test]
+fn store_reader_picks_up_the_new_key_from_the_store() {
+    let mut h = with_reader(policy());
+    h.run(3 * 60);
+    let new_value = h.current_value();
+    assert_ne!(new_value, h.initial);
+    assert_eq!(loaded(&h, "trigger:daemon").as_deref(), Some(new_value.as_str()));
+    assert!(!h.w.borrow().key_alive(&h.initial));
+    assert_eq!(h.w.borrow().rejected, 0);
+}
+
+#[test]
+fn rollback_restores_the_store_before_a_store_reader_reloads() {
+    let mut h = with_reader(policy());
+    app(&h, "railway:myapp", |a| a.sick_on_new = true);
+    let report = h.tick();
+    assert!(matches!(report.finished, Some(Phase::RolledBack { .. })));
+    assert_eq!(h.current_value(), h.initial);
+    assert_eq!(loaded(&h, "trigger:daemon"), Some(h.initial.clone()), "daemon reloaded the old key, not the revoked new one");
+    h.run(30);
+    assert_eq!(h.w.borrow().rejected, 0);
+}
+
+#[test]
+fn reload_that_lies_holds_at_max_drain_without_proof() {
+    let mut h = with_reader(policy());
+    app(&h, "trigger:daemon", |a| a.ignore_reload = true);
+    h.run(3 * 60);
+    assert!(matches!(h.st.in_flight.as_ref().map(|r| &r.phase), Some(Phase::Held { .. })));
+    assert!(h.w.borrow().key_alive(&h.initial), "old key kept alive for the stuck daemon");
+    assert_eq!(h.w.borrow().rejected, 0);
+}
+
+#[test]
+fn proof_of_the_new_key_rolls_back_a_reload_that_lies() {
+    let p = Policy { prove_new_key: true, ..policy() };
+    // The daemon is the only thing that talks to the issuer, so nothing
+    // uses the new key.
+    let mut h = reader_world(p, false);
+    app(&h, "trigger:daemon", |a| a.ignore_reload = true);
+    h.run(30);
+    let reasons = rolled_back_reasons(&h);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("no use of the new key yet"), "{}", reasons[0]);
+    assert!(h.w.borrow().key_alive(&h.initial));
+    assert_eq!(alive(&h), 1, "the unused new key was revoked");
+    assert_eq!(h.w.borrow().rejected, 0);
+}
+
+#[test]
+fn proof_of_the_new_key_passes_once_traffic_moves_it() {
+    let p = Policy { prove_new_key: true, ..policy() };
+    let mut h = reader_world(p, false);
+    h.run(3 * 60);
+    assert_eq!(loaded(&h, "trigger:daemon").as_deref(), Some(h.current_value().as_str()));
+    assert!(!h.w.borrow().key_alive(&h.initial));
+    assert_eq!(h.st.generation, 1);
+    assert_eq!(h.w.borrow().rejected, 0);
 }

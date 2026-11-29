@@ -17,6 +17,7 @@ quiet = "30m"          # the old key's meter must stay flat this long
 max_drain = "6h"       # still in use after this long: hold and alarm
 verify_timeout = "20m" # deploys not live by then: roll back
 tripwire = "0"         # e.g. "24h" to cap and watch each retired key
+# prove_new_key = true # wait for the new key's first use before draining
 # ignore_keys = ["<hash of a key the census should never report>"]
 
 [secret.openrouter-myapp.issuer]
@@ -51,6 +52,17 @@ owner = "your-org"
 repo = "your-repo"
 # environment = "production"
 name = "OPENROUTER_API_KEY"
+
+# A workload that loads its key from the store when it restarts (a docker
+# compose stack fed from Infisical, say). Countersign drops `request`; a
+# systemd path unit on the host restarts the workload and writes
+# "<id> ok" or "<id> fail <why>" to `done`, echoing the id from `request`.
+# Keep both files out of every container mount, and turn on prove_new_key.
+# [[secret.openrouter-myapp.consumer]]
+# kind = "trigger"
+# name = "myapp"
+# request = "/home/you/.myapp/rotation/reload-requested"
+# done = "/home/you/.myapp/rotation/reload-done"
 
 # Asked after every deploy is live. A failure rolls back while the old
 # key still works.

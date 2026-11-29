@@ -45,6 +45,10 @@ pub struct SecretConfig {
     pub tripwire: Option<String>,
     pub retry: Option<String>,
     pub verify_timeout: Option<String>,
+    /// Wait for the new key's first use at the issuer before draining the
+    /// old one. Needs an issuer with a usage meter (OpenRouter).
+    #[serde(default)]
+    pub prove_new_key: bool,
     /// Issuer key ids the census should never report, such as the
     /// management key itself if the issuer lists it.
     #[serde(default)]
@@ -124,6 +128,13 @@ pub enum ConsumerConfig {
         /// Write `VAR=value` in an env file. Unset: the file holds only the value.
         var: Option<String>,
     },
+    /// A workload that reloads itself from the store: Countersign drops
+    /// `request` and waits for a `<id> ok` line in `done`.
+    Trigger {
+        name: String,
+        request: PathBuf,
+        done: PathBuf,
+    },
 }
 
 fn project() -> String {
@@ -197,6 +208,10 @@ impl SecretConfig {
         set(&mut p.tripwire_secs, &self.tripwire)?;
         set(&mut p.retry_secs, &self.retry)?;
         set(&mut p.verify_timeout_secs, &self.verify_timeout)?;
+        p.prove_new_key = self.prove_new_key;
+        if p.prove_new_key && matches!(self.issuer, IssuerConfig::Supabase { .. }) {
+            return Err("prove_new_key needs a usage meter, and Supabase has none".into());
+        }
         if p.quiet_secs == 0 || p.quiet_secs >= p.max_drain_secs {
             return Err("quiet must be above 0 and below max_drain".into());
         }
@@ -219,7 +234,7 @@ impl SecretConfig {
                 ConsumerConfig::Railway { token, .. } | ConsumerConfig::Github { token, .. } => {
                     out.push(("consumer.token", token.as_str()))
                 }
-                ConsumerConfig::File { .. } => {}
+                ConsumerConfig::File { .. } | ConsumerConfig::Trigger { .. } => {}
             }
         }
         out
@@ -243,6 +258,14 @@ impl Config {
             }
             let mut seen = BTreeSet::new();
             for c in &s.consumers {
+                if let ConsumerConfig::Trigger { name, request, done } = c {
+                    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                        return Err(err("trigger names may hold only letters, digits, '-' and '_'".into()));
+                    }
+                    if !request.is_absolute() || !done.is_absolute() || request == done {
+                        return Err(err(format!("trigger {name}: request and done must be two different absolute paths")));
+                    }
+                }
                 let n = consumer_name(c);
                 if !seen.insert(n.clone()) {
                     return Err(err(format!("two consumers are both called {n}")));
@@ -278,6 +301,7 @@ pub fn consumer_name(c: &ConsumerConfig) -> String {
         ConsumerConfig::Github { owner, repo, name, .. } => format!("github:{owner}/{repo}/{name}"),
         ConsumerConfig::File { path, var: Some(v) } => format!("file:{}#{v}", path.display()),
         ConsumerConfig::File { path, var: None } => format!("file:{}", path.display()),
+        ConsumerConfig::Trigger { name, .. } => format!("trigger:{name}"),
     }
 }
 
@@ -348,6 +372,27 @@ kind = "file"
 path = "/tmp/x.env"
 var = "K"
 "#;
+
+    #[test]
+    fn trigger_consumer_and_proof_parse_and_are_checked() {
+        let with = MIN.replace("[secret.or.issuer]", "prove_new_key = true\n[secret.or.issuer]").replace(
+            "var = \"K\"\n",
+            "var = \"K\"\n[[secret.or.consumer]]\nkind = \"trigger\"\nname = \"daemon\"\nrequest = \"/home/u/.myapp/rotation/reload-requested\"\ndone = \"/home/u/.myapp/rotation/reload-done\"\n",
+        );
+        let c = Config::parse(&with).unwrap();
+        assert!(c.secret["or"].policy().unwrap().prove_new_key);
+        assert_eq!(consumer_name(&c.secret["or"].consumers[1]), "trigger:daemon");
+
+        let relative = with.replace("request = \"/home/u", "request = \"home/u");
+        assert!(Config::parse(&relative).unwrap_err().contains("absolute"));
+        let same = with.replace("reload-done", "reload-requested");
+        assert!(Config::parse(&same).unwrap_err().contains("different"));
+        let bad_name = with.replace("name = \"daemon\"", "name = \"../x\"");
+        assert!(Config::parse(&bad_name).is_err());
+
+        let supabase = "[secret.sb]\nprove_new_key = true\n[secret.sb.issuer]\nkind = \"supabase\"\ntoken = \"sb-token\"\nproject_ref = \"abcdefghijklmnop\"\n[secret.sb.store]\nkind = \"infisical\"\nclient_id = \"id\"\nclient_secret = \"infisical-secret\"\nproject_id = \"p\"\nenvironment = \"prod\"\nname = \"K\"\n[[secret.sb.consumer]]\nkind = \"file\"\npath = \"/tmp/x\"\n";
+        assert!(Config::parse(supabase).unwrap_err().contains("usage meter"));
+    }
 
     #[test]
     fn durations() {

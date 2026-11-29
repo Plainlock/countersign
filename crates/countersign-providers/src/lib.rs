@@ -13,3 +13,4 @@ pub mod openrouter;
 pub mod railway;
 pub mod supabase;
 pub mod time;
+pub mod trigger;

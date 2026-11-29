@@ -1,6 +1,6 @@
 # Countersign: design
 
-Status: v0.1 built, Nov 28, 2026. Engine, signed config, signed audit log, six providers, the CLI and systemd units, with 82 tests. Not yet run against a live account; see Known imperfections.
+Status: v0.1 built, Nov 28, 2026. Engine, signed config, signed audit log, seven providers, the CLI and systemd units, with 92 tests. Not yet run against a live account; see Known imperfections.
 
 ## The one idea: revoke on proof
 
@@ -43,12 +43,12 @@ A systemd timer runs `countersign tick` every 15 minutes. Each run does a census
 1. **Mint** a new key at the issuer, labelled `countersign/<secret>/g<generation>`.
 2. **Stage**: write the new value to every sink (Railway, GitHub Actions, a file), then to the store (Infisical) last. After each write, read it back and compare fingerprints where the platform allows it.
 3. **Reload** each consumer (redeploy, restart).
-4. **Verify.** Each consumer reports healthy, pending or unhealthy. A Railway redeploy is pending while it builds, so a slow build is waited for across runs rather than rolled back; anything still pending after `verify_timeout` (20 minutes) rolls back. Once nothing is pending, the smoke checks (`[[check]]` URLs) run against the app itself. From here the new value is dropped from memory.
+4. **Verify.** Each consumer reports healthy, pending or unhealthy. A Railway redeploy is pending while it builds, so a slow build is waited for across runs rather than rolled back; anything still pending after `verify_timeout` (20 minutes) rolls back. Once nothing is pending, the smoke checks (`[[check]]` URLs) run against the app itself. With `prove_new_key` on, the new key's own meter must then show a first use, so a reload that reports success while the workload still runs on the old key rolls back inside `verify_timeout` instead of stalling the drain until `max_drain`. From here the new value is dropped from memory.
 5. **Drain**: watch the old key's usage meter until it's flat for the quiet window. The meter is a counter plus a last-used time: OpenRouter's counter is spend, which free models don't move, so `last_used_at` catches those. Issuers with no meter get a blind grace period instead, and the audit log says so.
 6. **Tripwire** (optional): cap the old key near zero and watch it.
 7. **Revoke** the old key. The audit entry records which proof justified it.
 
-**Rollback.** Any failure before the drain rolls back: the old value goes back to every consumer that was written, consumers are reloaded only if they had been, and the new key is revoked. The old value comes from memory, or from the store, which still holds it because the store is written last (or holds it as its previous version). A write that was refused (403) is known not to have landed and isn't restored. A write that timed out may have landed, so it is restored. If any restore fails, Countersign holds with both keys alive rather than guess.
+**Rollback.** Any failure before the drain rolls back: the old value goes back to every consumer that was written, then consumers are reloaded if they had been, and the new key is revoked. Every write, the store's included, lands before any reload, so a workload that reloads from the store finds the old value there. The old value comes from memory, or from the store, which still holds it because the store is written last (or holds it as its previous version). A write that was refused (403) is known not to have landed and isn't restored. A write that timed out may have landed, so it is restored. If any restore fails, Countersign holds with both keys alive rather than guess.
 
 **Crashes.** State is saved after every step, and the audit log with it. The new value is never written to disk. Just before a mint, state records the label it's about to use; if the run dies before the key is recorded (or the mint call timed out but went through), the next run finds that key by its label and deletes it, since it was never delivered anywhere. If a run dies mid-staging, the next run can't finish staging, so it restores every consumer that can't show it still holds the old key, deletes the new key, and retries after the backoff. A crash during the drain resumes from state alone, because draining needs only key ids. A revoke that fails is retried every run until it lands.
 
@@ -67,6 +67,7 @@ A systemd timer runs `countersign tick` every 15 minutes. Each run does a census
 | tripwire | off | Cap and watch the retired key for this long |
 | retry | 30m | Backoff after a rollback |
 | verify_timeout | 20m | Roll back if deploys aren't live and healthy by then |
+| prove_new_key | off | Also wait for the new key's first use at the issuer before draining. Metered issuers only. |
 
 ### Config
 
@@ -95,6 +96,7 @@ Issuers mint and revoke. Consumers hold values. The store is the one consumer th
 | Railway | Yes | Yes | Redeploy the current deployment | Writes skip deploys; reload redeploys once; health follows that deployment until it's live. Needs a healthcheck for zero downtime. The GraphQL shapes are from the docs and community schema dumps, unverified against a live project. Sealed variables likely can't be read back (unverified). |
 | GitHub Actions secrets | Yes (sealed box) | No | Next workflow run | Write-only by design. |
 | Local file | Yes | Yes | None; use a systemd path unit | A whole file or one `VAR=value` line in an env file. Atomic write, mode 0600. Values that could break out of an env line are refused. |
+| Trigger file | Nothing to write | No | Drop a request file | For a workload that loads its key from the store when it restarts. A host unit sees `request`, restarts the workload and writes `<id> ok` or `<id> fail <why>` to `done`; only an id at or after the reload counts. Never follows a symlink; reads `done` with a 4 KB cap. Keep both files out of every container mount, since whatever can write `done` can claim success, and pair it with `prove_new_key`. |
 | Vercel | Later | Unverified | Redeploy | v0.2. |
 
 ## The tool's own threat model
@@ -153,18 +155,18 @@ These are documented rather than engineered away.
 
 ## Phases
 
-- **v0.1 (built):** engine, signed config, signed audit, OpenRouter and Supabase issuers, Infisical, Railway, GitHub Actions and local file consumers, smoke checks, systemd units, docs, fixture tests for every provider and whole runs against a fake cloud.
+- **v0.1 (built):** engine, signed config, signed audit, OpenRouter and Supabase issuers, Infisical, Railway, GitHub Actions, local file and trigger file consumers, smoke checks, systemd units, docs, fixture tests for every provider and whole runs against a fake cloud.
 - **v0.2:** xAI, Google, Neon (alternating roles), Vercel, GitHub App token broker, leak triggers, `burn --hard`, security-key config signatures, launchd.
 - **v0.3:** exec plugins, a runtime-fetch client crate.
 
 ## v0.1 status
 
-- Three crates: `countersign-core` (engine, state, ledger, signed audit log, mock world), `countersign-providers` (the six providers and the pinned HTTP layer) and `countersign` (config, signature check, commands, demo).
-- 82 tests pass, clippy clean:
-  - 27 engine rotations against the mock world, including slow and never-finishing deploys, free-model traffic, mint timeouts, crashes at every step, failed revokes, holds resolved by hand and store drift.
-  - 29 provider tests against fixture responses, each checking the requests it sends as well as how it reads the answers.
+- Three crates: `countersign-core` (engine, state, ledger, signed audit log, mock world), `countersign-providers` (the seven providers and the pinned HTTP layer) and `countersign` (config, signature check, commands, demo).
+- 92 tests pass, clippy clean:
+  - 32 engine rotations against the mock world, including slow and never-finishing deploys, a workload that reloads from the store, a reload that reports success but changes nothing, free-model traffic, mint timeouts, crashes at every step, failed revokes, holds resolved by hand and store drift.
+  - 33 provider tests against fixture responses and the local filesystem, each checking the requests it sends as well as how it reads the answers.
   - 7 whole runs of the real CLI code against a fake cloud: a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file; a crashed deploy that rolls back; a stray copy that holds; a burn; a hand-made key the census catches; a tampered config and a tampered audit log; and a `check` that writes nothing. Each asserts that no request hit a dead key and no secret reached disk.
-  - 19 unit tests for fingerprints, the signed audit chain, the config format and the signature check (one against a signature made by `ssh-keygen`).
+  - 20 unit tests for fingerprints, the signed audit chain, the config format and the signature check (one against a signature made by `ssh-keygen`).
 - Commands: `check`, `init`, `tick`, `rotate`, `burn`, `status`, `resolve`, `audit verify`, `audit-pubkey`, `keygen`, `demo`.
 
 ## Sources

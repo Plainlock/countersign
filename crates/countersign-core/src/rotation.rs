@@ -37,6 +37,13 @@ pub struct Policy {
     /// After reload, consumers and checks must be healthy within this long
     /// (a deploy can take minutes), or the rotation rolls back.
     pub verify_timeout_secs: u64,
+    /// After reload, also wait for the new key's own meter to show a first
+    /// use before the drain starts. A reload that reports success while
+    /// the workload still runs on the old key then rolls back inside
+    /// `verify_timeout` instead of stalling the drain until `max_drain`.
+    /// Needs an issuer with a usage meter, and a workload that calls the
+    /// issuer at least once inside `verify_timeout`.
+    pub prove_new_key: bool,
 }
 
 impl Policy {
@@ -50,6 +57,7 @@ impl Policy {
             tripwire_secs: 0,
             retry_secs: 30 * 60,
             verify_timeout_secs: 20 * 60,
+            prove_new_key: false,
         }
     }
 }

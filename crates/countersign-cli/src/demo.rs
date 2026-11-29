@@ -45,6 +45,7 @@ impl Sim {
             tripwire_secs: 0,
             retry_secs: 30 * MIN,
             verify_timeout_secs: 20 * MIN,
+            prove_new_key: false,
         };
         let engine = Engine::new(
             "openrouter-myapp",

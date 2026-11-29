@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use crate::audit::{AuditLog, Event, Proof};
-use crate::provider::{Check, Consumer, Health, Issuer, IssuerCaps, KeyId, ProviderError, Store};
+use crate::provider::{Activity, Check, Consumer, Health, Issuer, IssuerCaps, KeyId, ProviderError, Store};
 use crate::rotation::{Alarm, HoldReason, KeyRef, Phase, Policy, Rotation, SecretState};
 use crate::secret::{Fingerprint, FingerprintKey, SecretValue};
 
@@ -480,6 +480,18 @@ impl Engine {
                         }
                     }
                 }
+                // Healthy isn't the same as on the new key: a reload can
+                // report success while the workload still runs on the old
+                // one. With proof asked for, the new key's own meter has to
+                // show a first use before the drain can start.
+                if pending.is_empty() && self.policy.prove_new_key && self.issuer.caps().usage_meter {
+                    let issuer = self.issuer.name().to_string();
+                    match self.issuer.usage(&rot.new.key_id) {
+                        Ok(a) if a.used_since(&Activity::default()) => {}
+                        Ok(_) => pending.push(format!("{issuer}: no use of the new key yet")),
+                        Err(e) => pending.push(format!("{issuer}: can't read the new key's meter: {e}")),
+                    }
+                }
                 if !pending.is_empty() {
                     if now.saturating_sub(since) >= self.policy.verify_timeout_secs {
                         let reason = format!(
@@ -733,15 +745,21 @@ impl Engine {
         let mut failed = Vec::new();
         match old_value {
             Some(old_value) => {
+                // Every write lands before any reload. A workload that
+                // reloads from the store (a trigger consumer) must find
+                // the old value there, and the store is written last.
                 for name in &written {
-                    let c = self.consumer_mut(name);
-                    let mut result = c.write(&old_value);
-                    if reload && result.is_ok() {
-                        result = c.reload();
-                    }
-                    match result {
+                    match self.consumer_mut(name).write(&old_value) {
                         Ok(()) => restored.push(name.clone()),
                         Err(_) => failed.push(name.clone()),
+                    }
+                }
+                if reload && failed.is_empty() {
+                    for name in &written {
+                        if self.consumer_mut(name).reload().is_err() {
+                            restored.retain(|n| n != name);
+                            failed.push(name.clone());
+                        }
                     }
                 }
             }

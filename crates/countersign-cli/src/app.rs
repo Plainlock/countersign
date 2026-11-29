@@ -22,6 +22,7 @@ use countersign_providers::infisical::{self, Infisical};
 use countersign_providers::openrouter::{self, OpenRouter};
 use countersign_providers::railway::{self, Railway, TokenKind};
 use countersign_providers::supabase::{self, Supabase};
+use countersign_providers::trigger::TriggerFile;
 
 use crate::config::{
     self, Config, ConsumerConfig, Creds, IssuerConfig, SecretConfig, StoreConfig, consumer_name, parse_duration,
@@ -157,6 +158,7 @@ pub fn build(sc: &SecretConfig, creds: &Creds, net: &dyn Network) -> Result<Buil
                 environment.clone(),
                 name.clone(),
             )),
+            ConsumerConfig::Trigger { name, request, done } => Box::new(TriggerFile::new(name, request.clone(), done.clone())),
             ConsumerConfig::File { path, var } => Box::new(FileSink::new(
                 path.clone(),
                 match var {

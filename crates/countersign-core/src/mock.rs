@@ -44,6 +44,9 @@ pub struct MockApp {
     pub deploying_for: u32,
     /// Every health check answers "still deploying" (a stuck build).
     pub never_ready: bool,
+    /// Reload reports success but the process keeps what it had loaded
+    /// (a restart script that exits 0 without recreating the container).
+    pub ignore_reload: bool,
 }
 
 #[derive(Debug, Default)]
@@ -265,6 +268,49 @@ impl Consumer for MockSink {
         } else {
             Health::Unhealthy("requests failing".into())
         })
+    }
+}
+
+/// A workload that loads its key from the store when told to reload, and
+/// holds nothing of its own: a daemon behind a trigger file. Its `stored`
+/// field is never used.
+pub struct MockStoreReader {
+    w: Shared,
+    name: String,
+}
+
+impl MockStoreReader {
+    pub fn new(w: Shared, name: &str) -> Self {
+        Self { w, name: name.into() }
+    }
+}
+
+impl Consumer for MockStoreReader {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn write(&mut self, _value: &SecretValue) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn read_back(&self, _fk: &FingerprintKey) -> Result<Option<Fingerprint>, ProviderError> {
+        Ok(None)
+    }
+    fn reload(&mut self) -> Result<(), ProviderError> {
+        let mut w = self.w.borrow_mut();
+        let from_store = w.store.last().cloned();
+        let app = w.apps.get_mut(&self.name).expect("app exists");
+        if app.fail_reload {
+            return Err(ProviderError::Transient("reload script failed".into()));
+        }
+        if !app.ignore_reload {
+            app.loaded = from_store;
+        }
+        let name = self.name.clone();
+        w.calls.push(format!("{name}: reloaded from the store"));
+        Ok(())
+    }
+    fn healthy(&self, since: u64) -> Result<Health, ProviderError> {
+        MockSink::new(self.w.clone(), &self.name).healthy(since)
     }
 }
 
