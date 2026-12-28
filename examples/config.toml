@@ -7,6 +7,9 @@
 # docs/install.md section 4.
 
 [settings]
+# Fingerprint of the audit checkpoint key (printed by `countersign keygen`).
+# Pinned here, a missing or different checkpoint key stops every run.
+# audit_checkpoint_key = "64 hex characters"
 state_dir = "/var/lib/countersign"
 
 [secret.openrouter-myapp]

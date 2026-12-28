@@ -136,18 +136,33 @@ new construction):
 the last is at least a day old and there are entries since). What it buys
 and what it doesn't:
 
-- Everything up to the last checkpoint is protected against a future
-  Ed25519 forger. Entries after it (at most a day's worth) have Ed25519
-  only, which matters only to an attacker who can forge Ed25519 today.
+- A checkpoint you recorded off the host proves everything before it.
+  Each checkpoint's line goes to the journal (`audit #SEQ HASH audit
+  checkpoint`); `audit verify --expect-checkpoint SEQ:HASH` checks the log
+  against one you wrote down, so a log rewritten before it fails even if
+  the rewriter could forge Ed25519 and stripped every checkpoint.
+- On the host, the checks are weaker, and the reason is plain: the host
+  signs a new checkpoint over whatever log it is shown. So an Ed25519
+  forger who strips the checkpoints from a short log, and fixes the state's
+  head, gets the next checkpoint signed over the forgery. With the key
+  pinned (below), the host refuses a log with more than 256 entries after
+  its last checkpoint (or with none), which catches stripping from any
+  log older than a few days; `audit checkpoint-now` adopts a log that
+  predates checkpoints, once, on purpose. The off-host record is what
+  makes it a proof.
 - The checkpoint key is its own credential (`audit-pq-key`), sealed like the
-  others, so the Ed25519 key alone can't make a checkpoint.
+  others, so the Ed25519 key alone can't make a checkpoint. Pin its
+  fingerprint in the signed config (`settings.audit_checkpoint_key`): then
+  a missing or different credential stops every run, so someone with the
+  host can't quietly turn checkpoints off or swap the key. Without the pin,
+  deleting the credential turns checkpoints off and only `check` says so.
 - A checkpoint's signature covers its own position (its sequence number)
   and the previous hash, so it can't be moved to another log or place.
 - Both keys sit on the same host, so a root compromise of the host can sign
   anything with either key, as before. Checkpoints are about the future
   forger, not about the host.
-- Without the credential, Countersign runs as before with no checkpoints,
-  and `check` and `audit verify` say so.
+- Without the credential (and no pin), Countersign runs as before with no
+  checkpoints, and `check` and `audit verify` say so.
 
 ## Runner
 
@@ -193,7 +208,9 @@ These are documented rather than engineered away.
 - Linux and systemd only. macOS would need a launchd job.
 - Config signatures need the policy's signers on separate machines. If two automatic signers share this host, they count once (signet counts distinct hosts), so a host compromise still can't sign a config without the human. Hardware-held signing keys are not supported by signet yet.
 - During the legacy window, the one listed config is protected by root's pin of a policy naming its exact hash plus one classical Ed25519 signature: not post-quantum. The window closes on its end date, or as soon as a signet-signed config is accepted.
-- signet's state is in `/var/lib/countersign/signet`. Deleting it stops every run (a missing state is never a fresh start); recovering is `countersign-admin signet-init` plus re-signing with a fresh generation, as postQ's `docs/ceremony.md` describes.
+- signet's state is in `/var/lib/countersign/signet`. Deleting it stops every run (a missing state is never a fresh start). Recovering resets rollback protection: after `countersign-admin signet-init`, the first envelope accepted sets the baseline, so an older signed config placed first would be accepted. So: take `[legacy_sshsig]` out of the policy first, put the newly signed config (a generation above any you signed before) in place before the first run, and check that `check` reports that generation. postQ's `docs/ceremony.md` has the rest.
+- `--signet-state` and `--subject` on the command line point at another state or subject, which starts the generation records over. Only root can set them (in the unit or through `countersign-admin`); `check` prints which are in use.
+- `--insecure-unsigned-config` is refused on any host with a signet trust directory or state, so it can't be used to drop back to an unsigned config by deleting signature files.
 - The audit log has at most a day of entries after its last checkpoint.
 
 ## Phases
@@ -211,7 +228,7 @@ These are documented rather than engineered away.
   - 7 whole runs of the real CLI code against a fake cloud: a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file; a crashed deploy that rolls back; a stray copy that holds; a burn; a hand-made key the census catches; a tampered config and a tampered audit log; and a `check` that writes nothing. Each asserts that no request hit a dead key and no secret reached disk.
   - 21 unit tests for fingerprints, the signed audit chain, the config format and the signature check (one against a signature made by `ssh-keygen`).
 - Commands: `check`, `init`, `tick`, `rotate`, `burn`, `status`, `resolve`, `audit verify`, `audit-pubkey`, `keygen`, `signet-init`, `demo`.
-- December 2026: the config check moved to signet and the audit log gained daily composite checkpoints. 100 tests pass (19 for the CLI, 48 in the engine, 33 for providers), including 3 whole runs for signet: the legacy window, a policy without a human, and a swapped checkpoint key.
+- December 2026: the config check moved to signet and the audit log gained daily composite checkpoints. 101 tests pass (20 for the CLI, 48 in the engine, 33 for providers), including 4 whole runs for signet: the legacy window, a policy without a human, a swapped checkpoint key, and a pinned checkpoint key that can't be removed, swapped or stripped.
 
 ## Sources
 

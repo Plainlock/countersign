@@ -236,6 +236,21 @@ impl AuditLog {
         Ok(true)
     }
 
+    /// How many entries come after the last checkpoint (all of them if there
+    /// is none).
+    pub fn uncovered(&self) -> usize {
+        match self.entries.iter().rposition(|e| matches!(e.event, Event::Checkpoint { .. })) {
+            Some(i) => self.entries.len() - 1 - i,
+            None => self.entries.len(),
+        }
+    }
+
+    /// Append a checkpoint now, whatever the interval (the one-time adoption
+    /// of a log that predates checkpoints).
+    pub fn checkpoint_now(&mut self, now: u64) -> Result<bool, String> {
+        self.checkpoint_if_due(now, 0)
+    }
+
     /// Check every checkpoint's composite signature against `public_key`.
     /// Returns how many there are and the seq of the last one.
     pub fn verify_checkpoints(&self, public_key: &signet::PublicKey) -> Result<(usize, Option<u64>), AuditError> {
@@ -447,6 +462,10 @@ mod tests {
         assert_eq!(back.verify_checkpoints(&pk).unwrap(), (2, Some(4)));
         // Another key's checkpoints don't verify.
         assert_eq!(back.verify_checkpoints(test_checkpointer(2).public_key()), Err(AuditError::BadCheckpoint { seq: 2 }));
+        assert_eq!(back.uncovered(), 0);
+        let mut more = back.clone();
+        more.append(20_000, "s", Event::Verified);
+        assert_eq!(more.uncovered(), 1);
     }
 
     #[test]

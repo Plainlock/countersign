@@ -72,11 +72,11 @@ Exit code 3 means a person needs to look: an alarm, a hold, or a rollback. The s
 cargo test --workspace
 ```
 
-100 tests:
+101 tests:
 
 - 48 in the engine: fingerprints, the signed audit chain and its checkpoints, and 34 whole rotations against a mock world, covering stray copies, tripwires, free-model traffic, slow and failed deploys, a rollback whose own reload fails, a reload that reports success but changes nothing, mint timeouts, crashes at every step, failed revokes and store drift.
 - 33 provider tests against fixture responses, checking the requests each provider sends as well as how it reads the answers.
-- 19 for the CLI: the config format; the old SSH signature code, kept for the legacy tests (including a signature made by `ssh-keygen`); and 10 whole runs of the real code against a fake cloud, from a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file, to a tampered config and audit log, a config signed only by machines, a rollback of the config, a policy without a human, the legacy window, and a swapped checkpoint key.
+- 20 for the CLI: the config format; the old SSH signature code, kept for the legacy tests (including a signature made by `ssh-keygen`); and 11 whole runs of the real code against a fake cloud, from a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file, to a tampered config and audit log, a config signed only by machines, a rollback of the config, a policy without a human, the legacy window, a swapped checkpoint key, and checkpoints that can't be removed, swapped or stripped once pinned.
 
 Most assert that no request ever hit a dead key and no secret value reached disk.
 

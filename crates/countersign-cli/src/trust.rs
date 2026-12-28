@@ -77,12 +77,28 @@ pub fn require_human(policy: &Policy) -> Result<(), String> {
     Ok(())
 }
 
+fn with_suffix(config: &Path, suffix: &str) -> PathBuf {
+    let mut s = config.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
 pub fn envelope_path(config: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.signet", config.display()))
+    with_suffix(config, ".signet")
 }
 
 pub fn sshsig_path(config: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.sig", config.display()))
+    with_suffix(config, ".sig")
+}
+
+/// Whether `p` exists. Only "not found" is no; any other error is an error,
+/// so a file we can't look at never counts as absent.
+fn present(p: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
 }
 
 fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
@@ -121,8 +137,8 @@ impl std::fmt::Display for SignedBy {
 }
 
 /// Is there any signature file beside the config?
-pub fn any_signature(config: &Path) -> bool {
-    std::fs::symlink_metadata(envelope_path(config)).is_ok() || std::fs::symlink_metadata(sshsig_path(config)).is_ok()
+pub fn any_signature(config: &Path) -> Result<bool, String> {
+    Ok(present(&envelope_path(config))? || present(&sshsig_path(config))?)
 }
 
 /// Check the config's signature and return the verified bytes. `now` is
@@ -132,7 +148,7 @@ pub fn open_config(config: &Path, trust: &TrustPaths, now: u64) -> Result<(Vec<u
     require_human(t.policy())?;
     let expect = Expect::new(NAMESPACE, PAYLOAD_TYPE, &trust.subject).map_err(|e| format!("subject: {e}"))?;
     let env_path = envelope_path(config);
-    if std::fs::symlink_metadata(&env_path).is_ok() {
+    if present(&env_path)? {
         let v = t
             .open_files(&expect, config, &env_path, MAX_CONFIG, Some(now))
             .map_err(|e| format!("{}: {e}", env_path.display()))?;

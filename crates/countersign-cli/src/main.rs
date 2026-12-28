@@ -26,8 +26,11 @@ payload type config, subject --subject (default config). See docs/install.md.
   status                     where each secret stands
   resolve SECRET --revoke | --drain | --rolled-back
                              act on a hold
-  audit verify [--pubkey HEX] [--pq-pubkey FILE]
+  audit verify [--pubkey HEX] [--pq-pubkey FILE|-] [--expect-checkpoint SEQ:HASH]
                              check the audit log's chain, signatures and checkpoints
+                             (FILE - reads the key from stdin)
+  audit checkpoint-now       add a checkpoint now: once, to adopt a log that
+                             predates checkpoints
   audit-pubkey               print this host's audit public keys
   keygen DIR                 make the fingerprint, audit and checkpoint keys in DIR
   keygen --pq-only DIR       make just the checkpoint key (hosts set up before it)
@@ -168,12 +171,24 @@ fn main() -> ExitCode {
             };
             app::resolve(&app, &net, now(), secret, how)
         }
-        ["audit", "verify"] => app::audit_verify(&app, None, None),
-        ["audit", "verify", "--pubkey", key] => app::audit_verify(&app, Some(key), None),
-        ["audit", "verify", "--pq-pubkey", f] => app::audit_verify(&app, None, Some(&PathBuf::from(f))),
-        ["audit", "verify", "--pubkey", key, "--pq-pubkey", f] | ["audit", "verify", "--pq-pubkey", f, "--pubkey", key] => {
-            app::audit_verify(&app, Some(key), Some(&PathBuf::from(f)))
+        ["audit", "verify", rest @ ..] => {
+            let mut v = app::VerifyArgs::default();
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let val = match it.next() {
+                    Some(x) => *x,
+                    None => return usage("audit verify flags each take a value"),
+                };
+                match *flag {
+                    "--pubkey" => v.pubkey = Some(val),
+                    "--pq-pubkey" => v.pq_pubkey = Some(val),
+                    "--expect-checkpoint" => v.expect_checkpoint = Some(val),
+                    _ => return usage("audit verify takes --pubkey HEX, --pq-pubkey FILE|- and --expect-checkpoint SEQ:HASH"),
+                }
+            }
+            app::audit_verify(&app, &v)
         }
+        ["audit", "checkpoint-now"] => app::audit_checkpoint_now(&app, now()),
         ["audit-pubkey"] => app::audit_pubkey(&app.creds),
         _ => return usage("unknown command"),
     };

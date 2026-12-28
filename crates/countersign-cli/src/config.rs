@@ -29,6 +29,11 @@ pub struct Config {
 pub struct Settings {
     pub state_dir: Option<PathBuf>,
     pub credentials_dir: Option<PathBuf>,
+    /// Fingerprint (64 hex) of the audit checkpoint key. When set, the
+    /// `audit-pq-key` credential must exist and match, and the log must
+    /// carry checkpoints. Pinning it in the signed config is what stops
+    /// someone with the host from quietly turning checkpoints off.
+    pub audit_checkpoint_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

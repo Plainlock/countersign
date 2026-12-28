@@ -517,7 +517,7 @@ fn a_full_rotation_moves_every_consumer_and_revokes_the_old_key_on_proof() {
     let st = &r.state().secrets[SECRET];
     assert_eq!((st.generation, st.current.as_ref().unwrap().key_id.0.as_str()), (1, "or-h1"));
     let pubkey = hex::encode(countersign_core::audit::AuditSigner::from_seed(AUDIT_SEED).public_key());
-    let verified = app::audit_verify(&r.app, Some(&pubkey), None);
+    let verified = app::audit_verify(&r.app, &app::VerifyArgs { pubkey: Some(&pubkey), ..Default::default() });
     assert_eq!(verified.code(), 0, "{:#?}", verified.lines);
     assert!(verified.lines.iter().any(|l| l.starts_with("checkpoints OK")), "{:#?}", verified.lines);
     r.no_secret_on_disk();
@@ -621,7 +621,11 @@ fn an_edited_config_or_audit_log_stops_everything() {
     assert!(app::load(&config, &r.trust, true, T0).is_err(), "a bad signature is never skipped");
     fs::remove_file(r.dir.join("config.toml.signet")).unwrap();
     assert!(app::load(&config, &r.trust, false, T0).err().unwrap().contains("signet sign"));
-    assert!(app::load(&config, &r.trust, true, T0).unwrap().signed_by.is_none(), "only with the insecure flag");
+    // The insecure flag is refused once the host has signet trust...
+    assert!(app::load(&config, &r.trust, true, T0).err().unwrap().contains("refusing --insecure-unsigned-config"));
+    // ...and loads unsigned only on a host with none.
+    let none = TrustPaths { trust_dir: r.dir.join("no-trust"), signet_state: r.dir.join("no-state"), ..r.trust.clone() };
+    assert!(app::load(&config, &none, true, T0).unwrap().signed_by.is_none(), "only with the insecure flag");
 
     // Signed by two automatic signers on the same host: no human, one host.
     let original = config_text(&r.dir);
@@ -719,6 +723,73 @@ fn a_policy_that_lets_the_config_through_without_a_human_is_refused() {
     let (trust, policy) = trust_with(&r.dir.join("nohuman"), &toml);
     sign_config(&r.dir, &policy, &config, 1, MAC_AND_CHECKER);
     assert!(app::load(&r.dir.join("config.toml"), &trust, false, T0).err().unwrap().contains("human"));
+}
+
+/// Re-sign the rig's config with the checkpoint key pinned, as generation 2.
+fn pin_checkpoint_key(r: &mut Rig) {
+    let fp = hex::encode(
+        countersign_core::audit::CheckpointSigner::from_bytes(&hex::decode(pq_test_key()).unwrap())
+            .unwrap()
+            .public_key()
+            .fingerprint(),
+    );
+    let config = config_text(&r.dir).replacen("[settings]\n", &format!("[settings]\naudit_checkpoint_key = \"{fp}\"\n"), 1);
+    fs::write(r.dir.join("config.toml"), &config).unwrap();
+    sign_config(&r.dir, &r.policy, &config, 2, MAC_AND_CHECKER);
+    r.app = app::load(&r.dir.join("config.toml"), &r.trust, false, r.now).expect("pinned config loads");
+}
+
+#[test]
+fn a_pinned_checkpoint_key_cannot_be_removed_swapped_or_stripped() {
+    let mut r = rig("checkpoint-pin");
+    pin_checkpoint_key(&mut r);
+    r.init();
+    assert_eq!(r.tick(Run::Tick).code(), 0);
+    let check = app::check(&r.app, &r.cloud);
+    assert!(check.lines.iter().any(|l| l.contains("pinned by the signed config")), "{:#?}", check.lines);
+    let key_path = r.dir.join("creds").join(app::AUDIT_PQ_KEY);
+
+    // The credential removed: every run stops.
+    fs::rename(&key_path, r.dir.join("moved")).unwrap();
+    let out = r.tick(Run::Tick);
+    assert_ne!(out.code(), 0, "{:#?}", out.lines);
+    assert!(out.lines.iter().any(|l| l.contains("isn't there")), "{:#?}", out.lines);
+    // Another key in its place: refused before anything else.
+    use sha2::Digest as _;
+    fs::write(&key_path, hex::encode(sha2::Sha512::digest(b"another TEST key"))).unwrap();
+    let out = r.tick(Run::Tick);
+    assert!(out.lines.iter().any(|l| l.contains("isn't the checkpoint key the config pins")), "{:#?}", out.lines);
+    fs::rename(r.dir.join("moved"), &key_path).unwrap();
+
+    // Someone who can forge Ed25519 rewrites the log without checkpoints
+    // (here: re-signed with the real audit key, which is the same thing) and
+    // fixes the state's head. A long uncovered log is refused.
+    let mut forged = countersign_core::audit::AuditLog::new()
+        .with_signer(countersign_core::audit::AuditSigner::from_seed(AUDIT_SEED));
+    for i in 0..(app::MAX_UNCOVERED as u64 + 5) {
+        forged.append(T0 + i, SECRET, countersign_core::audit::Event::Verified);
+    }
+    fs::write(r.dir.join("state/audit.jsonl"), forged.to_jsonl() + "\n").unwrap();
+    let mut st = r.state();
+    st.audit_head = forged.head();
+    fs::write(r.dir.join("state/state.json"), st.to_json()).unwrap();
+    let out = r.tick(Run::Tick);
+    assert_eq!(out.code(), 3, "{:#?}", out.lines);
+    assert!(out.lines.iter().any(|l| l.contains("checkpoints may have been stripped")), "{:#?}", out.lines);
+    // A checkpoint recorded off the host catches it too.
+    let v = app::audit_verify(&r.app, &app::VerifyArgs { expect_checkpoint: Some("3:abc"), ..Default::default() });
+    assert_eq!(v.code(), 3, "{:#?}", v.lines);
+
+    // Adopting the log on purpose is one explicit command; then runs go on.
+    let adopt = app::audit_checkpoint_now(&r.app, r.now);
+    assert_eq!(adopt.code(), 0, "{:#?}", adopt.lines);
+    assert_eq!(r.tick(Run::Tick).code(), 0);
+    let last = r.state().audit_head.unwrap();
+    let ok = app::audit_verify(
+        &r.app,
+        &app::VerifyArgs { expect_checkpoint: Some(&format!("{}:{}", last.seq, last.hash)), ..Default::default() },
+    );
+    assert_eq!(ok.code(), 0, "{:#?}", ok.lines);
 }
 
 #[test]
