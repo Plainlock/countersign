@@ -22,3 +22,24 @@ fresh checkpoint over the forged log.
 | 8 | Low | `keygen` chmodded whatever directory the path named | Created with mode 0700; an existing path must be a directory we own, not a symlink |
 | 9 | Info | `--signet-state` / `--subject` restart rollback tracking | `check` prints them; written down as a limit |
 | 10 | Info | State reset recovery reopens rollback and the legacy window | Recovery steps written in design.md |
+
+## Round 2 (fresh context, commit 9526952)
+
+Findings 2, 3, 5, 6, 7, 9 and 10 held. New points and what was done:
+
+- `checkpoint-now` could be pointed at a rewritten log, and the error
+  message suggested it. It now refuses a log that has any checkpoint, needs
+  the head as the journal recorded it (`SEQ:HASH`), and the error message
+  only suggests it for a log with no checkpoints.
+- A burst of entries (a leaked admin token minting hundreds of keys, each
+  an alarm) could exceed the limit and lock the host out. A checkpoint is
+  now also added after 128 entries, whatever the time.
+- `--expect-checkpoint` was skipped when no checkpoint key was available.
+  It now runs first, on the chain alone. Comparison is case-insensitive;
+  repeated flags are refused.
+- The insecure flag could be combined with moved trust paths; refused now,
+  and existence checks don't follow symlinks.
+- design.md overstated the on-host check; reworded: only the off-host line
+  is proof.
+- Left as is (low): `keygen` has a small window between checking its
+  directory and setting its mode, which needs write access to the parent.

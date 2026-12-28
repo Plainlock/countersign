@@ -88,9 +88,16 @@ pub struct App {
 pub fn load(config_path: &Path, trust: &TrustPaths, insecure_unsigned: bool, now: u64) -> Result<App, String> {
     if insecure_unsigned {
         // Once a host has signet trust, the flag can't be used to drop back
-        // to an unsigned config by deleting the signature files.
+        // to an unsigned config by deleting the signature files, nor by
+        // pointing the trust paths somewhere empty.
+        let d = TrustPaths::default();
+        if trust.trust_dir != d.trust_dir || trust.signet_state != d.signet_state {
+            return Err("refusing --insecure-unsigned-config together with --trust-dir or --signet-state".into());
+        }
         for p in [&trust.trust_dir, &trust.signet_state] {
-            match p.try_exists() {
+            match fs::symlink_metadata(p).map(|_| true).or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound { Ok(false) } else { Err(e) }
+            }) {
                 Ok(false) => {}
                 Ok(true) => {
                     return Err(format!(
@@ -119,9 +126,9 @@ pub fn load(config_path: &Path, trust: &TrustPaths, insecure_unsigned: bool, now
 /// an error, never "no key".
 pub fn checkpoint_signer(creds: &Creds) -> Result<Option<CheckpointSigner>, String> {
     let path = creds.dir().join(AUDIT_PQ_KEY);
-    match path.try_exists() {
-        Ok(true) => {}
-        Ok(false) => return Ok(None),
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("credential {AUDIT_PQ_KEY}: {e}")),
     }
     let v = creds.get(AUDIT_PQ_KEY)?;
@@ -312,10 +319,18 @@ fn open_with(app: &App, adopt: bool) -> Result<Opened, String> {
             .verify_checkpoints(c.public_key())
             .map_err(|e| format!("the audit log's checkpoints don't verify against this host's checkpoint key: {e}"))?;
         if app.config.settings.audit_checkpoint_key.is_some() && !adopt && audit.uncovered() > MAX_UNCOVERED {
-            return Err(format!(
-                "the audit log has {} entries after its last checkpoint (the limit is {MAX_UNCOVERED}): checkpoints may have been stripped. If this log predates checkpoints, adopt it once with `countersign audit checkpoint-now`",
-                audit.uncovered()
-            ));
+            let has_any = audit.entries().iter().any(|e| matches!(e.event, countersign_core::audit::Event::Checkpoint { .. }));
+            return Err(if has_any {
+                format!(
+                    "the audit log has {} entries after its last checkpoint (the limit is {MAX_UNCOVERED}): the log may have been rewritten after that checkpoint. Compare it with the checkpoint lines you recorded off this host (`audit verify --expect-checkpoint`); don't adopt it",
+                    audit.uncovered()
+                )
+            } else {
+                format!(
+                    "the audit log has {} entries and no checkpoint: checkpoints may have been stripped. Only if this log predates checkpoints, compare its head with the journal's last `audit #` line and adopt it with `countersign audit checkpoint-now SEQ:HASH`",
+                    audit.uncovered()
+                )
+            });
         }
         audit = audit.with_checkpointer(c);
     }
@@ -439,13 +454,31 @@ pub fn run(app: &App, net: &dyn Network, now: u64, what: Run) -> Out {
     out
 }
 
-/// Add a checkpoint now: once, to adopt a log that predates checkpoints.
-pub fn audit_checkpoint_now(app: &App, now: u64) -> Out {
+/// Add the first checkpoint: once, to adopt a log that predates checkpoints.
+/// `expect_head` is `SEQ:HASH` of the log's last entry as the journal
+/// recorded it, so the operator compares before signing. A log that already
+/// has a checkpoint is never adopted this way.
+pub fn audit_checkpoint_now(app: &App, now: u64, expect_head: &str) -> Out {
     let mut out = Out::default();
     let Opened { mut ledger, mut state, mut audit, .. } = match open_with(app, true) {
         Ok(o) => o,
         Err(e) => return out.fail(e),
     };
+    if audit.entries().iter().any(|e| matches!(e.event, countersign_core::audit::Event::Checkpoint { .. })) {
+        out.needs_human = true;
+        return out.fail("the log already has a checkpoint, so it isn't adopted again: compare it with your off-host checkpoint lines instead");
+    }
+    match (audit.head(), expect_head.split_once(':')) {
+        (Some(h), Some((seq, hash))) if seq.parse::<u64>().ok() == Some(h.seq) && hash.trim().eq_ignore_ascii_case(&h.hash) => {}
+        (Some(h), _) => {
+            out.needs_human = true;
+            return out.fail(format!(
+                "the log's head is #{} {}, not what you gave; compare with the journal before adopting",
+                h.seq, h.hash
+            ));
+        }
+        (None, _) => return out.fail("the log is empty; nothing to adopt"),
+    }
     match audit.checkpoint_now(now) {
         Ok(true) => {}
         Ok(false) => return out.fail(format!("no checkpoint added: the log is empty, already ends in one, or there is no {AUDIT_PQ_KEY} credential")),
@@ -612,6 +645,22 @@ pub fn audit_verify(app: &App, args: &VerifyArgs) -> Out {
             return out;
         }
     }
+    // A checkpoint recorded off the host needs only the chain (checked
+    // above), so it is compared even when no checkpoint key is available.
+    if let Some(want) = args.expect_checkpoint {
+        let Some((seq, hash)) = want.split_once(':').and_then(|(s, h)| s.parse::<u64>().ok().map(|s| (s, h))) else {
+            return out.fail("--expect-checkpoint takes SEQ:HASH");
+        };
+        match audit.entries().get(seq as usize) {
+            Some(e) if matches!(e.event, countersign_core::audit::Event::Checkpoint { .. }) && e.hash.eq_ignore_ascii_case(hash.trim()) => {
+                out.say(format!("checkpoint #{seq} matches the one you recorded"));
+            }
+            _ => {
+                out.needs_human = true;
+                out.error(format!("checkpoint #{seq} is missing or differs from the one you recorded: the log was rewritten"));
+            }
+        }
+    }
     let pq = match args.pq_pubkey {
         Some(src) => match read_pq_pubkey(src) {
             Ok(k) => Some((k, "the checkpoint key you gave")),
@@ -649,20 +698,6 @@ pub fn audit_verify(app: &App, args: &VerifyArgs) -> Out {
         Err(e) => {
             out.needs_human = true;
             out.error(format!("audit log does not verify: {e}"));
-        }
-    }
-    if let Some(want) = args.expect_checkpoint {
-        let Some((seq, hash)) = want.split_once(':').and_then(|(s, h)| s.parse::<u64>().ok().map(|s| (s, h))) else {
-            return out.fail("--expect-checkpoint takes SEQ:HASH");
-        };
-        match audit.entries().get(seq as usize) {
-            Some(e) if matches!(e.event, countersign_core::audit::Event::Checkpoint { .. }) && e.hash == hash.trim() => {
-                out.say(format!("checkpoint #{seq} matches the one you recorded"));
-            }
-            _ => {
-                out.needs_human = true;
-                out.error(format!("checkpoint #{seq} is missing or differs from the one you recorded: the log was rewritten"));
-            }
         }
     }
     out

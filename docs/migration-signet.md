@@ -94,10 +94,12 @@ sudo countersign-admin check
 
 `check` should say the config is signed by your SSH principal with
 "LEGACY ... accepted only until" and the date, and "audit checkpoints: on".
-The log has no checkpoint yet; add the first one on purpose:
+The log has no checkpoint yet; add the first one on purpose. Take the
+log's last line from the journal (`journalctl -u countersign | grep 'audit #' | tail -1`
+shows `audit #SEQ HASH ...`), and give its SEQ and HASH:
 
 ```sh
-sudo countersign-admin audit checkpoint-now
+sudo countersign-admin audit checkpoint-now SEQ:HASH
 ```
 
 Write down the line it prints (`audit #SEQ HASH ...`), off this host.

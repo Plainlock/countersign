@@ -29,8 +29,10 @@ payload type config, subject --subject (default config). See docs/install.md.
   audit verify [--pubkey HEX] [--pq-pubkey FILE|-] [--expect-checkpoint SEQ:HASH]
                              check the audit log's chain, signatures and checkpoints
                              (FILE - reads the key from stdin)
-  audit checkpoint-now       add a checkpoint now: once, to adopt a log that
-                             predates checkpoints
+  audit checkpoint-now SEQ:HASH
+                             add the first checkpoint, once, to a log that
+                             predates checkpoints; SEQ:HASH is the log's last
+                             entry as the journal recorded it
   audit-pubkey               print this host's audit public keys
   keygen DIR                 make the fingerprint, audit and checkpoint keys in DIR
   keygen --pq-only DIR       make just the checkpoint key (hosts set up before it)
@@ -179,16 +181,19 @@ fn main() -> ExitCode {
                     Some(x) => *x,
                     None => return usage("audit verify flags each take a value"),
                 };
-                match *flag {
-                    "--pubkey" => v.pubkey = Some(val),
-                    "--pq-pubkey" => v.pq_pubkey = Some(val),
-                    "--expect-checkpoint" => v.expect_checkpoint = Some(val),
+                let slot = match *flag {
+                    "--pubkey" => &mut v.pubkey,
+                    "--pq-pubkey" => &mut v.pq_pubkey,
+                    "--expect-checkpoint" => &mut v.expect_checkpoint,
                     _ => return usage("audit verify takes --pubkey HEX, --pq-pubkey FILE|- and --expect-checkpoint SEQ:HASH"),
+                };
+                if slot.replace(val).is_some() {
+                    return usage("each audit verify flag may be given once");
                 }
             }
             app::audit_verify(&app, &v)
         }
-        ["audit", "checkpoint-now"] => app::audit_checkpoint_now(&app, now()),
+        ["audit", "checkpoint-now", head] => app::audit_checkpoint_now(&app, now(), head),
         ["audit-pubkey"] => app::audit_pubkey(&app.creds),
         _ => return usage("unknown command"),
     };

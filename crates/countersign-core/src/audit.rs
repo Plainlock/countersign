@@ -125,6 +125,10 @@ fn signed_message(hash: &str) -> Vec<u8> {
 /// The checkpoint signature's context string (RFC 10073 `ctx`), which keeps
 /// these signatures apart from signet envelopes and anything else.
 pub const CHECKPOINT_CTX: &[u8] = b"countersign/audit-checkpoint/v1";
+/// A checkpoint is also due, whatever the time, once this many entries
+/// follow the last one, so a busy day (or a flood of alarms) never leaves a
+/// long uncovered tail.
+pub const CHECKPOINT_AFTER_ENTRIES: usize = 128;
 /// Entry `secret` field for checkpoints.
 pub const CHECKPOINT_SECRET: &str = "audit";
 
@@ -224,6 +228,7 @@ impl AuditLog {
         let last_cp = self.entries.iter().rev().find(|e| matches!(e.event, Event::Checkpoint { .. }));
         if let Some(cp) = last_cp
             && now.saturating_sub(cp.at) < every_secs
+            && self.uncovered() < CHECKPOINT_AFTER_ENTRIES
         {
             return Ok(false);
         }

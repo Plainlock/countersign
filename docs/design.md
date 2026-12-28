@@ -142,14 +142,17 @@ and what it doesn't:
   against one you wrote down, so a log rewritten before it fails even if
   the rewriter could forge Ed25519 and stripped every checkpoint.
 - On the host, the checks are weaker, and the reason is plain: the host
-  signs a new checkpoint over whatever log it is shown. So an Ed25519
-  forger who strips the checkpoints from a short log, and fixes the state's
-  head, gets the next checkpoint signed over the forgery. With the key
-  pinned (below), the host refuses a log with more than 256 entries after
-  its last checkpoint (or with none), which catches stripping from any
-  log older than a few days; `audit checkpoint-now` adopts a log that
-  predates checkpoints, once, on purpose. The off-host record is what
-  makes it a proof.
+  signs a new checkpoint over whatever log it is shown. With the key pinned
+  (below), it refuses a log with more than 256 entries after its last
+  checkpoint (or with none); a checkpoint is added once a day, or sooner
+  after 128 entries, so a real log never gets near that. That stops only a
+  forger who keeps the log long. An Ed25519 forger can still replace the
+  whole log with one of 256 entries or fewer, or rewrite up to 256 entries
+  after the last real checkpoint, fix the state's head, and get the next
+  checkpoint signed over the forgery. Only the line you recorded off the
+  host is proof. `audit checkpoint-now SEQ:HASH` adopts a log that
+  predates checkpoints: once, only for a log with no checkpoint, and only
+  when you give the head the journal recorded.
 - The checkpoint key is its own credential (`audit-pq-key`), sealed like the
   others, so the Ed25519 key alone can't make a checkpoint. Pin its
   fingerprint in the signed config (`settings.audit_checkpoint_key`): then

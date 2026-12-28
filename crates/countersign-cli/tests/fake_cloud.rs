@@ -623,9 +623,15 @@ fn an_edited_config_or_audit_log_stops_everything() {
     assert!(app::load(&config, &r.trust, false, T0).err().unwrap().contains("signet sign"));
     // The insecure flag is refused once the host has signet trust...
     assert!(app::load(&config, &r.trust, true, T0).err().unwrap().contains("refusing --insecure-unsigned-config"));
-    // ...and loads unsigned only on a host with none.
-    let none = TrustPaths { trust_dir: r.dir.join("no-trust"), signet_state: r.dir.join("no-state"), ..r.trust.clone() };
-    assert!(app::load(&config, &none, true, T0).unwrap().signed_by.is_none(), "only with the insecure flag");
+    // ...or with trust paths moved somewhere empty...
+    let moved = TrustPaths { trust_dir: r.dir.join("no-trust"), signet_state: r.dir.join("no-state"), ..r.trust.clone() };
+    assert!(app::load(&config, &moved, true, T0).err().unwrap().contains("--trust-dir"));
+    // ...and loads unsigned only on a host with no signet trust at all (the
+    // default paths, absent on a test machine).
+    let defaults = TrustPaths::default();
+    if !defaults.trust_dir.exists() && !defaults.signet_state.exists() {
+        assert!(app::load(&config, &defaults, true, T0).unwrap().signed_by.is_none(), "only with the insecure flag");
+    }
 
     // Signed by two automatic signers on the same host: no human, one host.
     let original = config_text(&r.dir);
@@ -776,13 +782,18 @@ fn a_pinned_checkpoint_key_cannot_be_removed_swapped_or_stripped() {
     let out = r.tick(Run::Tick);
     assert_eq!(out.code(), 3, "{:#?}", out.lines);
     assert!(out.lines.iter().any(|l| l.contains("checkpoints may have been stripped")), "{:#?}", out.lines);
+
     // A checkpoint recorded off the host catches it too.
     let v = app::audit_verify(&r.app, &app::VerifyArgs { expect_checkpoint: Some("3:abc"), ..Default::default() });
     assert_eq!(v.code(), 3, "{:#?}", v.lines);
 
-    // Adopting the log on purpose is one explicit command; then runs go on.
-    let adopt = app::audit_checkpoint_now(&r.app, r.now);
+    // Adopting needs the head the journal recorded, and is refused for a log
+    // that already has checkpoints.
+    let head = forged.head().unwrap();
+    assert_ne!(app::audit_checkpoint_now(&r.app, r.now, "0:abc").code(), 0);
+    let adopt = app::audit_checkpoint_now(&r.app, r.now, &format!("{}:{}", head.seq, head.hash));
     assert_eq!(adopt.code(), 0, "{:#?}", adopt.lines);
+    assert_ne!(app::audit_checkpoint_now(&r.app, r.now, &format!("{}:{}", head.seq + 1, head.hash)).code(), 0);
     assert_eq!(r.tick(Run::Tick).code(), 0);
     let last = r.state().audit_head.unwrap();
     let ok = app::audit_verify(
