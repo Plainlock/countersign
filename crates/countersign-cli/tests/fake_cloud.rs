@@ -13,12 +13,18 @@ use std::rc::Rc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use countersign::app::{self, App, Network, Out, Run};
-use countersign::sshsig;
+use countersign::trust::{self, Checks, SignedBy, TrustPaths};
 use countersign_core::{Resolution, State};
 use countersign_providers::http::{Method, Pinned, Request, Response, Transport};
 use countersign_providers::time::format_rfc3339;
 use crypto_box::SecretKey;
 use serde_json::{Value, json};
+use signet::Policy;
+use signet::testutil::{sign_payload, two_of_three};
+
+#[allow(dead_code)]
+mod support;
+use support::sshsig;
 
 const T0: u64 = 1_796_000_000;
 const TICK: u64 = 15 * 60;
@@ -27,6 +33,28 @@ const VAR: &str = "OPENROUTER_API_KEY";
 const INITIAL: &str = "sk-or-v1-mock-initial-0000";
 const SIGNER_SEED: [u8; 32] = [7; 32];
 const AUDIT_SEED: [u8; 32] = [8; 32];
+/// The usual signers: the human (TEST key 1) and the checker (TEST key 2).
+const MAC_AND_CHECKER: &[(&str, u32)] = &[("mac", 1), ("checker", 2)];
+
+/// TEST checkpoint key: fixed bytes, never used outside tests.
+fn pq_test_key() -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha512::digest(b"countersign TEST audit-pq-key"))
+}
+
+/// A signet trust dir and state under `dir` holding `policy_toml` as v1.
+fn trust_with(dir: &Path, policy_toml: &str) -> (TrustPaths, Policy) {
+    let (trust_dir, signet_state) =
+        signet::testutil::install(&dir.join("signet"), &[(1, policy_toml.as_bytes().to_vec(), None)]);
+    let policy = Policy::parse(policy_toml.as_bytes()).unwrap();
+    let t = TrustPaths { trust_dir, signet_state, subject: trust::DEFAULT_SUBJECT.into(), checks: Checks::SkipOwnershipForTests };
+    (t, policy)
+}
+
+fn sign_config(dir: &Path, policy: &Policy, config: &str, generation: u64, signers: &[(&str, u32)]) {
+    let env = sign_payload(policy, trust::PAYLOAD_TYPE, trust::DEFAULT_SUBJECT, config.as_bytes(), generation, None, signers);
+    fs::write(dir.join("config.toml.signet"), env).unwrap();
+}
 
 struct OrKey {
     hash: String,
@@ -325,6 +353,8 @@ struct Rig {
     dir: PathBuf,
     cloud: FakeCloud,
     app: App,
+    trust: TrustPaths,
+    policy: Policy,
     now: u64,
 }
 
@@ -391,16 +421,17 @@ fn rig(name: &str) -> Rig {
         ("github-token", "mock-gh-token".to_string()),
         (app::FINGERPRINT_KEY, hex::encode([4u8; 32])),
         (app::AUDIT_KEY, hex::encode(AUDIT_SEED)),
+        (app::AUDIT_PQ_KEY, pq_test_key()),
     ] {
         fs::write(creds.join(file), format!("{value}\n")).unwrap();
     }
     fs::write(dir.join("app.env"), format!("PORT=8080\n{VAR}={INITIAL}\n")).unwrap();
     let config = config_text(&dir);
     fs::write(dir.join("config.toml"), &config).unwrap();
-    fs::write(dir.join("config.toml.sig"), sshsig::sign(&SIGNER_SEED, sshsig::NAMESPACE, config.as_bytes())).unwrap();
-    fs::write(dir.join("allowed_signers"), format!("ops {}\n", sshsig::public_line(&SIGNER_SEED))).unwrap();
-    let app = app::load(&dir.join("config.toml"), &dir.join("allowed_signers"), false).expect("signed config loads");
-    Rig { dir, cloud: FakeCloud::new(), app, now: T0 }
+    let (trust, policy) = trust_with(&dir, &two_of_three(trust::NAMESPACE, 1, &[trust::PAYLOAD_TYPE]));
+    sign_config(&dir, &policy, &config, 1, MAC_AND_CHECKER);
+    let app = app::load(&dir.join("config.toml"), &trust, false, T0).expect("signed config loads");
+    Rig { dir, cloud: FakeCloud::new(), app, trust, policy, now: T0 }
 }
 
 impl Rig {
@@ -486,8 +517,9 @@ fn a_full_rotation_moves_every_consumer_and_revokes_the_old_key_on_proof() {
     let st = &r.state().secrets[SECRET];
     assert_eq!((st.generation, st.current.as_ref().unwrap().key_id.0.as_str()), (1, "or-h1"));
     let pubkey = hex::encode(countersign_core::audit::AuditSigner::from_seed(AUDIT_SEED).public_key());
-    let verified = app::audit_verify(&r.app, Some(&pubkey));
+    let verified = app::audit_verify(&r.app, Some(&pubkey), None);
     assert_eq!(verified.code(), 0, "{:#?}", verified.lines);
+    assert!(verified.lines.iter().any(|l| l.starts_with("checkpoints OK")), "{:#?}", verified.lines);
     r.no_secret_on_disk();
     let status = app::status(&r.app, r.now);
     assert!(status.lines.iter().any(|l| l.contains("generation 1, live key or-h1")), "{:#?}", status.lines);
@@ -581,13 +613,26 @@ fn a_key_made_by_hand_at_the_issuer_raises_an_alarm_once() {
 fn an_edited_config_or_audit_log_stops_everything() {
     let r = rig("tamper");
     let config = r.dir.join("config.toml");
-    let signers = r.dir.join("allowed_signers");
-    fs::write(&config, config_text(&r.dir).replace("myapp\"\nname", "evil\"\nname")).unwrap();
-    let err = app::load(&config, &signers, false).err().unwrap();
+    let edited = config_text(&r.dir).replace("myapp\"\nname", "evil\"\nname");
+    fs::write(&config, &edited).unwrap();
+    let err = app::load(&config, &r.trust, false, T0).err().unwrap();
     assert!(err.contains("doesn't match"), "{err}");
-    fs::remove_file(r.dir.join("config.toml.sig")).unwrap();
-    assert!(app::load(&config, &signers, false).err().unwrap().contains("ssh-keygen -Y sign"));
-    assert!(app::load(&config, &signers, true).unwrap().signed_by.is_none(), "only with the insecure flag");
+    // A present but bad envelope is refused even with the insecure flag.
+    assert!(app::load(&config, &r.trust, true, T0).is_err(), "a bad signature is never skipped");
+    fs::remove_file(r.dir.join("config.toml.signet")).unwrap();
+    assert!(app::load(&config, &r.trust, false, T0).err().unwrap().contains("signet sign"));
+    assert!(app::load(&config, &r.trust, true, T0).unwrap().signed_by.is_none(), "only with the insecure flag");
+
+    // Signed by two automatic signers on the same host: no human, one host.
+    let original = config_text(&r.dir);
+    fs::write(&config, &original).unwrap();
+    sign_config(&r.dir, &r.policy, &original, 2, &[("checker", 2), ("reviewer", 3)]);
+    assert!(app::load(&config, &r.trust, false, T0).is_err());
+    // An older generation than the one accepted is a rollback.
+    sign_config(&r.dir, &r.policy, &original, 2, MAC_AND_CHECKER);
+    app::load(&config, &r.trust, false, T0).expect("generation 2");
+    sign_config(&r.dir, &r.policy, &original, 1, MAC_AND_CHECKER);
+    assert!(app::load(&config, &r.trust, false, T0).err().unwrap().contains("rollback"));
 
     let mut r = rig("tamper-audit");
     r.init();
@@ -608,10 +653,83 @@ fn check_reads_everything_and_writes_nothing() {
     let out = app::check(&r.app, &r.cloud);
     assert_eq!(out.code(), 0, "{:#?}", out.lines);
     assert!(out.lines.iter().any(|l| l.contains("railway:myapp matches the store")));
-    assert!(out.lines.iter().any(|l| l.contains("config signed by ops")));
+    assert!(out.lines.iter().any(|l| l.contains("config signed by checker + mac (signet")), "{:#?}", out.lines);
+    assert!(out.lines.iter().any(|l| l.contains("audit checkpoints: on")), "{:#?}", out.lines);
     let c = r.cloud.0.borrow();
     assert_eq!(c.infisical.len(), before);
     assert_eq!(c.or_keys.len(), 1);
     assert!(c.deploys.is_empty());
     assert!(c.gh_sealed.is_none());
+}
+
+/// A policy for the move from OpenSSH signatures: the TEST 2-of-3, plus a
+/// legacy window listing these exact config bytes until `until`.
+fn legacy_policy(config: &str, until: &str) -> String {
+    use sha2::Digest as _;
+    let sha = hex::encode(sha2::Sha512::digest(config.as_bytes()));
+    format!(
+        "{}[legacy_sshsig]\nuntil = \"{until}\"\n\n[[legacy_sshsig.allow]]\npayload_type = \"config\"\nsubject = \"config\"\npayload_sha512 = \"{sha}\"\nnamespace = \"countersign\"\nallowed_signer = \"ops {}\"\n",
+        two_of_three(trust::NAMESPACE, 1, &[trust::PAYLOAD_TYPE]),
+        sshsig::public_line(&SIGNER_SEED)
+    )
+}
+
+#[test]
+fn the_old_ssh_signature_works_only_for_the_listed_file_until_the_date() {
+    let r = rig("legacy");
+    let config_path = r.dir.join("config.toml");
+    let config = config_text(&r.dir);
+    fs::remove_file(r.dir.join("config.toml.signet")).unwrap();
+    fs::write(r.dir.join("config.toml.sig"), sshsig::sign(&SIGNER_SEED, sshsig::NAMESPACE, config.as_bytes())).unwrap();
+    // T0 is 2026-11-30; the window runs to 2027-01-15.
+    let fresh = r.dir.join("fresh");
+    let (trust, policy) = trust_with(&fresh, &legacy_policy(&config, "2027-01-15"));
+    let app = app::load(&config_path, &trust, false, T0).expect("legacy accepted inside the window");
+    assert!(matches!(app.signed_by, Some(SignedBy::LegacySshsig { .. })));
+    assert!(app.signed_by.as_ref().unwrap().to_string().contains("LEGACY"));
+
+    // Other bytes, even validly SSH-signed, are refused.
+    let other = format!("{config}\n# edited\n");
+    fs::write(&config_path, &other).unwrap();
+    fs::write(r.dir.join("config.toml.sig"), sshsig::sign(&SIGNER_SEED, sshsig::NAMESPACE, other.as_bytes())).unwrap();
+    assert!(app::load(&config_path, &trust, false, T0).is_err());
+    fs::write(&config_path, &config).unwrap();
+    fs::write(r.dir.join("config.toml.sig"), sshsig::sign(&SIGNER_SEED, sshsig::NAMESPACE, config.as_bytes())).unwrap();
+
+    // Once a signet envelope has been accepted, the window is closed.
+    sign_config(&r.dir, &policy, &config, 1, MAC_AND_CHECKER);
+    app::load(&config_path, &trust, false, T0).expect("signet envelope");
+    fs::remove_file(r.dir.join("config.toml.signet")).unwrap();
+    assert!(app::load(&config_path, &trust, false, T0).err().unwrap().contains("legacy"));
+
+    // A fresh state past the date: refused, and it stays closed even if the
+    // clock goes back.
+    let later = r.dir.join("later");
+    let (trust, _) = trust_with(&later, &legacy_policy(&config, "2027-01-15"));
+    let past = 1_800_000_000; // 2027-01-15T08:00Z, past the date
+    assert!(app::load(&config_path, &trust, false, past).is_err());
+    assert!(app::load(&config_path, &trust, false, T0).err().unwrap().contains("closed"));
+}
+
+#[test]
+fn a_policy_that_lets_the_config_through_without_a_human_is_refused() {
+    let r = rig("nohuman");
+    let config = config_text(&r.dir);
+    let toml = two_of_three(trust::NAMESPACE, 1, &[]) + "[[payload]]\ntype = \"config\"\n";
+    let (trust, policy) = trust_with(&r.dir.join("nohuman"), &toml);
+    sign_config(&r.dir, &policy, &config, 1, MAC_AND_CHECKER);
+    assert!(app::load(&r.dir.join("config.toml"), &trust, false, T0).err().unwrap().contains("human"));
+}
+
+#[test]
+fn checkpoints_need_the_right_key() {
+    let mut r = rig("checkpoint-key");
+    r.init();
+    // Swap the host's checkpoint key: the existing checkpoints no longer
+    // verify, and the run refuses to go on.
+    use sha2::Digest as _;
+    fs::write(r.dir.join("creds").join(app::AUDIT_PQ_KEY), hex::encode(sha2::Sha512::digest(b"another TEST key"))).unwrap();
+    let out = r.tick(Run::Tick);
+    assert_eq!(out.code(), 3, "{:#?}", out.lines);
+    assert!(out.lines.iter().any(|l| l.contains("checkpoint")), "{:#?}", out.lines);
 }

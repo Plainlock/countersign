@@ -21,21 +21,23 @@ sudo install -D -m 0755 packaging/countersign-alert /usr/local/libexec/countersi
 
 ## 2. Host keys
 
-Two keys stay on this host and never leave it: one keys the fingerprints
-in state and the audit log, the other signs every audit entry.
+Three keys stay on this host and never leave it: one keys the fingerprints
+in state and the audit log, one signs every audit entry (Ed25519), and one
+signs the log's daily checkpoint (signet: ML-DSA-65 + Ed25519).
 
 ```sh
 sudo countersign keygen /root/cs-keys
 ```
 
-Write down the audit public key it prints, somewhere off this host. It's
+Write down the audit public key it prints, and copy
+`/root/cs-keys/audit-pq-key.pub` (public) somewhere off this host. They're
 how you'll know later that nobody rewrote the log.
 
 Encrypt both into systemd's credential store (bound to the TPM when the
 host has one), then delete the plaintext:
 
 ```sh
-for k in fingerprint-key audit-key; do
+for k in fingerprint-key audit-key audit-pq-key; do
   sudo systemd-creds encrypt --name=$k /root/cs-keys/$k /etc/credstore.encrypted/$k
 done
 sudo sh -c 'shred -u /root/cs-keys/* && rmdir /root/cs-keys'
@@ -76,24 +78,61 @@ Add a `LoadCredentialEncrypted=` line to `countersign.service` for each.
 
 ## 4. Config, signed
 
-Copy `examples/config.toml` and fill in your ids. On the machine you trust
-(your laptop, not this host), sign it:
+The config is signed with signet: hybrid Ed25519 + ML-DSA-65 signatures,
+two of three signers on different machines with a human among them, under
+a policy that root pins on this host. The `signet` tool, the key steps and
+the policy layout are in the postQ repository (`docs/ceremony.md`);
+Countersign uses namespace `countersign`, payload type `config` and subject
+`config`.
 
-```sh
-ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n countersign config.toml
-```
+1. Build `signet` at the commit Countersign pins (see `Cargo.toml`) and
+   install it to `/usr/local/bin/signet`.
+2. Keys and the policy: follow postQ's `docs/ceremony.md` steps 1 to 4.
+   The policy's `[[payload]] type = "config"` must have
+   `require_roles = ["human"]` and a threshold of at least 2, and must not
+   set `allow_same_host`; Countersign refuses any other.
+3. Trust directory, as root: `/etc/signet/countersign/policies/1.toml` and
+   `/etc/signet/countersign/policy.pin`, all root-owned and not group- or
+   world-writable. Take the pin line from the signing machine, not from
+   this host, and check that this host computes the same line:
 
-Then on the host:
+   ```sh
+   read -r -p "pin line from the signing machine: " PIN
+   ```
 
-```sh
-sudo install -d -m 0755 /etc/countersign
-sudo install -m 0644 config.toml config.toml.sig /etc/countersign/
-echo "you $(cat ~/.ssh/id_ed25519.pub)" | sudo tee /etc/countersign/allowed_signers
-```
+   ```sh
+   [ -n "$PIN" ] && [ "$(signet policy check /etc/signet/countersign/policies/1.toml | sed -n 's/^pin line: //p')" = "$PIN" ] \
+     && printf '%s\n' "$PIN" | sudo tee /etc/signet/countersign/policy.pin \
+     || echo "MISMATCH: stop here"
+   ```
 
-Every run checks the signature before it reads the config. Someone who
-gets write access to `/etc` can't point your keys somewhere else without
-your signing key. Re-sign after every edit.
+4. signet's state, once, as the service's user:
+
+   ```sh
+   sudo countersign-admin signet-init
+   ```
+
+5. Sign `config.toml` (copy `examples/config.toml` and fill in your ids):
+
+   ```sh
+   signet sign --policy 1.toml --key KEY --signer ID --payload config.toml \
+     --type config --subject config --generation 1
+   ```
+
+   Each further signer adds to the same `config.toml.signet` with
+   `--envelope config.toml.signet`. After every edit, sign again with a
+   higher `--generation`: an older or reused one is refused.
+6. Install both files:
+
+   ```sh
+   sudo install -d -m 0755 /etc/countersign
+   sudo install -m 0644 config.toml config.toml.signet /etc/countersign/
+   ```
+
+Every run checks the envelope against the pinned policy before it reads a
+byte of the config. Someone who gets write access to `/etc/countersign`
+can't point your keys somewhere else without the human's key and a second
+signer's.
 
 ## 5. Check, adopt, start
 

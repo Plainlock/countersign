@@ -13,7 +13,6 @@ use countersign_core::{Policy, SecretValue};
 use serde::Deserialize;
 
 pub const DEFAULT_CONFIG: &str = "/etc/countersign/config.toml";
-pub const DEFAULT_ALLOWED_SIGNERS: &str = "/etc/countersign/allowed_signers";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/countersign";
 
 #[derive(Debug, Deserialize)]
