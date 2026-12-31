@@ -7,10 +7,16 @@ use std::process::ExitCode;
 use countersign::app::{self, Out, RealNetwork, Run};
 use countersign::config;
 use countersign::demo;
+use countersign::trust::{self, SignedBy, TrustPaths};
 use countersign_core::Resolution;
 
 const USAGE: &str = "\
-usage: countersign [--config PATH] [--allowed-signers PATH] [--insecure-unsigned-config] COMMAND
+usage: countersign [--config PATH] [--trust-dir DIR] [--signet-state DIR] [--subject NAME]
+                   [--insecure-unsigned-config] COMMAND
+
+The config must be signed with signet (config.toml.signet beside it), checked
+against the pinned policy in --trust-dir (default /etc/signet/countersign),
+payload type config, subject --subject (default config). See docs/install.md.
 
   check                      read-only: reach every provider and compare what they hold
   init SECRET [--key-id ID]  adopt the key that's live today as generation 0
@@ -20,10 +26,18 @@ usage: countersign [--config PATH] [--allowed-signers PATH] [--insecure-unsigned
   status                     where each secret stands
   resolve SECRET --revoke | --drain | --rolled-back
                              act on a hold
-  audit verify [--pubkey HEX]
-                             check the audit log's chain and signatures
-  audit-pubkey               print this host's audit public key
-  keygen DIR                 make the fingerprint and audit keys in DIR
+  audit verify [--pubkey HEX] [--pq-pubkey FILE|-] [--expect-checkpoint SEQ:HASH]
+                             check the audit log's chain, signatures and checkpoints
+                             (FILE - reads the key from stdin)
+  audit checkpoint-now SEQ:HASH
+                             add the first checkpoint, once, to a log that
+                             predates checkpoints; SEQ:HASH is the log's last
+                             entry as the journal recorded it
+  audit-pubkey               print this host's audit public keys
+  keygen DIR                 make the fingerprint, audit and checkpoint keys in DIR
+  keygen --pq-only DIR       make just the checkpoint key (hosts set up before it)
+  signet-init                create signet's empty state (install time; run
+                             it through countersign-admin, as the service user)
   demo                       two simulated rotations, narrated; no network
 
 Exit codes: 0 fine, 1 something failed, 2 usage, 3 a person needs to look.";
@@ -63,7 +77,7 @@ fn usage(msg: &str) -> ExitCode {
 fn main() -> ExitCode {
     harden();
     let mut config_path = PathBuf::from(config::DEFAULT_CONFIG);
-    let mut signers = PathBuf::from(config::DEFAULT_ALLOWED_SIGNERS);
+    let mut trust = TrustPaths::default();
     let mut insecure = false;
     let mut args = Vec::new();
     let mut it = std::env::args().skip(1);
@@ -73,10 +87,23 @@ fn main() -> ExitCode {
                 Some(p) => config_path = p.into(),
                 None => return usage("--config needs a path"),
             },
-            "--allowed-signers" => match it.next() {
-                Some(p) => signers = p.into(),
-                None => return usage("--allowed-signers needs a path"),
+            "--trust-dir" => match it.next() {
+                Some(p) => trust.trust_dir = p.into(),
+                None => return usage("--trust-dir needs a path"),
             },
+            "--signet-state" => match it.next() {
+                Some(p) => trust.signet_state = p.into(),
+                None => return usage("--signet-state needs a path"),
+            },
+            "--subject" => match it.next() {
+                Some(p) => trust.subject = p,
+                None => return usage("--subject needs a name"),
+            },
+            "--allowed-signers" => {
+                return usage(
+                    "--allowed-signers is gone: the config is now signed with signet. See docs/migration-signet.md",
+                );
+            }
             "--insecure-unsigned-config" => insecure = true,
             _ => args.push(a),
         }
@@ -96,19 +123,34 @@ fn main() -> ExitCode {
             println!("countersign {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        ["keygen", dir] => return print(&app::keygen(&PathBuf::from(dir))),
+        ["keygen", dir] => return print(&app::keygen(&PathBuf::from(dir), false)),
+        ["keygen", "--pq-only", dir] => return print(&app::keygen(&PathBuf::from(dir), true)),
+        ["signet-init"] => {
+            return match trust::init_state(&trust.signet_state) {
+                Ok(()) => {
+                    println!("created an empty signet state in {}", trust.signet_state.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
         _ => {}
     }
 
-    let app = match app::load(&config_path, &signers, insecure) {
+    let app = match app::load(&config_path, &trust, insecure, now()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(1);
         }
     };
-    if app.signed_by.is_none() {
-        eprintln!("warning: running on an UNSIGNED config; anyone who can edit it can redirect your keys");
+    match &app.signed_by {
+        None => eprintln!("warning: running on an UNSIGNED config; anyone who can edit it can redirect your keys"),
+        Some(by @ SignedBy::LegacySshsig { .. }) => eprintln!("warning: config signed by {by}"),
+        Some(_) => {}
     }
     let net = RealNetwork::new();
     let out = match args.as_slice() {
@@ -131,8 +173,27 @@ fn main() -> ExitCode {
             };
             app::resolve(&app, &net, now(), secret, how)
         }
-        ["audit", "verify"] => app::audit_verify(&app, None),
-        ["audit", "verify", "--pubkey", key] => app::audit_verify(&app, Some(key)),
+        ["audit", "verify", rest @ ..] => {
+            let mut v = app::VerifyArgs::default();
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let val = match it.next() {
+                    Some(x) => *x,
+                    None => return usage("audit verify flags each take a value"),
+                };
+                let slot = match *flag {
+                    "--pubkey" => &mut v.pubkey,
+                    "--pq-pubkey" => &mut v.pq_pubkey,
+                    "--expect-checkpoint" => &mut v.expect_checkpoint,
+                    _ => return usage("audit verify takes --pubkey HEX, --pq-pubkey FILE|- and --expect-checkpoint SEQ:HASH"),
+                };
+                if slot.replace(val).is_some() {
+                    return usage("each audit verify flag may be given once");
+                }
+            }
+            app::audit_verify(&app, &v)
+        }
+        ["audit", "checkpoint-now", head] => app::audit_checkpoint_now(&app, now(), head),
         ["audit-pubkey"] => app::audit_pubkey(&app.creds),
         _ => return usage("unknown command"),
     };

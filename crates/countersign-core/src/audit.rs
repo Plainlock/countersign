@@ -7,6 +7,14 @@
 //! has the disk. Cutting entries off the end is caught by the head recorded
 //! in the state file and by the hash printed to the journal on every write.
 //! Entries carry key ids and fingerprints, never values.
+//!
+//! Checkpoints add a post-quantum signature without changing the entries:
+//! now and then the log gets a `checkpoint` entry carrying a hybrid
+//! Ed25519 + ML-DSA-65 signature (RFC 10073 composite, via signet) over the
+//! hash of the entry before it. Because each hash commits to everything
+//! earlier, one checkpoint vouches for the whole log up to that point, even
+//! against someone who can one day forge Ed25519. docs/design.md says why
+//! this was chosen over a composite signature on every entry.
 
 use std::fmt;
 use std::sync::Arc;
@@ -57,6 +65,10 @@ pub enum Event {
     OrphanRevoked { key: KeyId, label: String },
     /// A human acted on a hold: `revoke`, `drain` or `rolled_back`.
     Resolved { action: String },
+    /// A composite signature over `prev`, the hash of the entry before this
+    /// one, so over the whole log so far. Base64. (Not `sig`: that name is
+    /// the entry's own Ed25519 signature.)
+    Checkpoint { scheme: String, checkpoint_sig: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +99,10 @@ pub enum AuditError {
     BadPublicKey,
     #[error("audit log ends before entry {seq}, which the state file saw: entries were cut off")]
     Truncated { seq: u64 },
+    #[error("audit checkpoint at entry {seq} has a bad signature")]
+    BadCheckpoint { seq: u64 },
+    #[error("audit checkpoint public key is not a valid signet public key")]
+    BadCheckpointKey,
 }
 
 const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -104,6 +120,46 @@ const SIG_DOMAIN: &[u8] = b"countersign/audit/v1\0";
 
 fn signed_message(hash: &str) -> Vec<u8> {
     [SIG_DOMAIN, hash.as_bytes()].concat()
+}
+
+/// The checkpoint signature's context string (RFC 10073 `ctx`), which keeps
+/// these signatures apart from signet envelopes and anything else.
+pub const CHECKPOINT_CTX: &[u8] = b"countersign/audit-checkpoint/v1";
+/// A checkpoint is also due, whatever the time, once this many entries
+/// follow the last one, so a busy day (or a flood of alarms) never leaves a
+/// long uncovered tail.
+pub const CHECKPOINT_AFTER_ENTRIES: usize = 128;
+/// Entry `secret` field for checkpoints.
+pub const CHECKPOINT_SECRET: &str = "audit";
+
+fn checkpoint_message(seq: u64, prev: &str) -> Vec<u8> {
+    let mut m = Vec::with_capacity(8 + prev.len());
+    m.extend_from_slice(&seq.to_be_bytes());
+    m.extend_from_slice(prev.as_bytes());
+    m
+}
+
+/// The checkpoint key: a signet (ML-DSA-65 + Ed25519) secret key from its own
+/// TPM-sealed credential, separate from the per-entry Ed25519 key.
+#[derive(Clone)]
+pub struct CheckpointSigner(Arc<signet::SecretKey>, Arc<signet::PublicKey>);
+
+impl CheckpointSigner {
+    pub fn from_bytes(sk: &[u8]) -> Result<Self, String> {
+        let sk = signet::SecretKey::from_bytes(sk).map_err(|e| e.to_string())?;
+        let pk = sk.public_key().map_err(|e| e.to_string())?;
+        Ok(Self(Arc::new(sk), Arc::new(pk)))
+    }
+
+    pub fn public_key(&self) -> &signet::PublicKey {
+        &self.1
+    }
+}
+
+impl fmt::Debug for CheckpointSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CheckpointSigner({})", hex::encode(self.1.fingerprint()))
+    }
 }
 
 /// The audit signing key. Its seed comes from a TPM-sealed credential and
@@ -132,6 +188,7 @@ impl fmt::Debug for AuditSigner {
 pub struct AuditLog {
     entries: Vec<Entry>,
     signer: Option<AuditSigner>,
+    checkpointer: Option<CheckpointSigner>,
 }
 
 impl PartialEq for AuditLog {
@@ -151,6 +208,74 @@ impl AuditLog {
     pub fn with_signer(mut self, signer: AuditSigner) -> Self {
         self.signer = Some(signer);
         self
+    }
+
+    /// Add checkpoints with this key when `checkpoint_if_due` says so.
+    pub fn with_checkpointer(mut self, c: CheckpointSigner) -> Self {
+        self.checkpointer = Some(c);
+        self
+    }
+
+    /// Append a checkpoint if there is a checkpoint key, the log has entries
+    /// the last checkpoint doesn't cover, and the last checkpoint is at least
+    /// `every_secs` old (or there is none). Returns whether it added one.
+    pub fn checkpoint_if_due(&mut self, now: u64, every_secs: u64) -> Result<bool, String> {
+        let Some(c) = self.checkpointer.clone() else { return Ok(false) };
+        let Some(last) = self.entries.last() else { return Ok(false) };
+        if matches!(last.event, Event::Checkpoint { .. }) {
+            return Ok(false);
+        }
+        let last_cp = self.entries.iter().rev().find(|e| matches!(e.event, Event::Checkpoint { .. }));
+        if let Some(cp) = last_cp
+            && now.saturating_sub(cp.at) < every_secs
+            && self.uncovered() < CHECKPOINT_AFTER_ENTRIES
+        {
+            return Ok(false);
+        }
+        let seq = self.entries.len() as u64;
+        let prev = last.hash.clone();
+        let sig = c.0.sign(&checkpoint_message(seq, &prev), CHECKPOINT_CTX).map_err(|e| e.to_string())?;
+        use base64::Engine as _;
+        let sig = base64::engine::general_purpose::STANDARD.encode(sig);
+        self.append(now, CHECKPOINT_SECRET, Event::Checkpoint { scheme: signet::scheme::SCHEME_NAME.into(), checkpoint_sig: sig });
+        Ok(true)
+    }
+
+    /// How many entries come after the last checkpoint (all of them if there
+    /// is none).
+    pub fn uncovered(&self) -> usize {
+        match self.entries.iter().rposition(|e| matches!(e.event, Event::Checkpoint { .. })) {
+            Some(i) => self.entries.len() - 1 - i,
+            None => self.entries.len(),
+        }
+    }
+
+    /// Append a checkpoint now, whatever the interval (the one-time adoption
+    /// of a log that predates checkpoints).
+    pub fn checkpoint_now(&mut self, now: u64) -> Result<bool, String> {
+        self.checkpoint_if_due(now, 0)
+    }
+
+    /// Check every checkpoint's composite signature against `public_key`.
+    /// Returns how many there are and the seq of the last one.
+    pub fn verify_checkpoints(&self, public_key: &signet::PublicKey) -> Result<(usize, Option<u64>), AuditError> {
+        use base64::Engine as _;
+        let mut n = 0;
+        let mut last = None;
+        for e in &self.entries {
+            if let Event::Checkpoint { scheme, checkpoint_sig: sig } = &e.event {
+                let ok = scheme == signet::scheme::SCHEME_NAME
+                    && base64::engine::general_purpose::STANDARD
+                        .decode(sig)
+                        .is_ok_and(|s| public_key.verify(&checkpoint_message(e.seq, &e.prev), CHECKPOINT_CTX, &s));
+                if !ok {
+                    return Err(AuditError::BadCheckpoint { seq: e.seq });
+                }
+                n += 1;
+                last = Some(e.seq);
+            }
+        }
+        Ok((n, last))
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -224,7 +349,7 @@ impl AuditLog {
         for (i, line) in s.lines().filter(|l| !l.trim().is_empty()).enumerate() {
             entries.push(serde_json::from_str(line).map_err(|_| AuditError::Parse { line: i + 1 })?);
         }
-        Ok(Self { entries, signer: None })
+        Ok(Self { entries, signer: None, checkpointer: None })
     }
 }
 
@@ -317,6 +442,61 @@ mod tests {
         cut.verify().unwrap();
         assert_eq!(cut.verify_against(Some(&head)), Err(AuditError::Truncated { seq: 2 }));
         log.verify_against(Some(&head)).unwrap();
+    }
+
+    fn test_checkpointer(i: u8) -> CheckpointSigner {
+        // TEST key: fixed bytes, never used outside tests.
+        CheckpointSigner::from_bytes(&sha2::Sha512::digest([b'T', b'E', b'S', b'T', i])).unwrap()
+    }
+
+    #[test]
+    fn checkpoints_are_periodic_and_verify() {
+        let (log, public) = signed();
+        let c = test_checkpointer(1);
+        let pk = c.public_key().clone();
+        let mut log = log.with_checkpointer(c);
+        assert!(log.checkpoint_if_due(10, 3600).unwrap(), "first one is due at once");
+        assert!(!log.checkpoint_if_due(11, 3600).unwrap(), "nothing new to cover");
+        log.append(12, "s", Event::Verified);
+        assert!(!log.checkpoint_if_due(13, 3600).unwrap(), "not yet an hour");
+        assert!(log.checkpoint_if_due(10 + 3600, 3600).unwrap());
+        log.verify_signed(&public).unwrap();
+        assert_eq!(log.verify_checkpoints(&pk).unwrap(), (2, Some(4)));
+        let back = AuditLog::from_jsonl(&log.to_jsonl()).unwrap();
+        back.verify_signed(&public).unwrap();
+        assert_eq!(back.verify_checkpoints(&pk).unwrap(), (2, Some(4)));
+        // Another key's checkpoints don't verify.
+        assert_eq!(back.verify_checkpoints(test_checkpointer(2).public_key()), Err(AuditError::BadCheckpoint { seq: 2 }));
+        assert_eq!(back.uncovered(), 0);
+        let mut more = back.clone();
+        more.append(20_000, "s", Event::Verified);
+        assert_eq!(more.uncovered(), 1);
+    }
+
+    #[test]
+    fn a_checkpoint_cannot_be_moved_or_altered() {
+        let (log, _) = signed();
+        let c = test_checkpointer(1);
+        let pk = c.public_key().clone();
+        let mut log = log.with_checkpointer(c);
+        log.checkpoint_if_due(10, 0).unwrap();
+        let cp = log.entries().last().unwrap().clone();
+        // The same signature replayed later in another log (different seq
+        // and prev) fails, even though that log's chain is rebuilt cleanly.
+        let mut other = AuditLog::new();
+        other.append(1, "s", Event::Verified);
+        other.append(2, "x", Event::Verified);
+        other.append(3, "y", Event::Verified);
+        other.append(cp.at, CHECKPOINT_SECRET, cp.event.clone());
+        other.verify().unwrap();
+        assert_eq!(other.verify_checkpoints(&pk), Err(AuditError::BadCheckpoint { seq: 3 }));
+        // A flipped signature byte fails.
+        let Event::Checkpoint { checkpoint_sig: sig, .. } = &cp.event else { unreachable!() };
+        let mut bad = sig.clone().into_bytes();
+        bad[10] = if bad[10] == b'A' { b'B' } else { b'A' };
+        let text = log.to_jsonl().replace(sig.as_str(), std::str::from_utf8(&bad).unwrap());
+        let tampered = AuditLog::from_jsonl(&text).unwrap();
+        assert!(tampered.verify().is_err() || tampered.verify_checkpoints(&pk).is_err());
     }
 
     #[test]

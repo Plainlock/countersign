@@ -28,6 +28,9 @@ UMask=0077
 
 LoadCredentialEncrypted=fingerprint-key
 LoadCredentialEncrypted=audit-key
+# The audit checkpoint key (signet). Made by `countersign keygen`, or
+# `countersign keygen --pq-only` on a host set up before checkpoints.
+LoadCredentialEncrypted=audit-pq-key
 LoadCredentialEncrypted=openrouter-management
 LoadCredentialEncrypted=infisical-secret
 LoadCredentialEncrypted=railway-token

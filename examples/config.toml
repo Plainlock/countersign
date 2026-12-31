@@ -1,12 +1,15 @@
 # Countersign config. Holds no secrets: every credential field names a
 # file in the credentials directory (systemd's $CREDENTIALS_DIRECTORY).
 #
-# Sign it on a machine you trust after every edit, and copy the .sig next
-# to it. Countersign refuses to run on an unsigned or edited config:
-#
-#   ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n countersign config.toml
+# Sign it with signet after every edit (payload type config, subject config,
+# a higher --generation each time) and copy config.toml.signet next to it.
+# Countersign refuses to run on an unsigned or edited config. Steps:
+# docs/install.md section 4.
 
 [settings]
+# Fingerprint of the audit checkpoint key (printed by `countersign keygen`).
+# Pinned here, a missing or different checkpoint key stops every run.
+# audit_checkpoint_key = "64 hex characters"
 state_dir = "/var/lib/countersign"
 
 [secret.openrouter-myapp]

@@ -108,11 +108,64 @@ Countersign can mint keys for every service it manages, which makes it the best 
 - **Process hardening.** systemd sandboxing (dynamic user, no new privileges, read-only system, no capabilities, a system call filter, restricted address families) and `MemorySwapMax=0` so keys never reach swap. In process: secret types that zero themselves on drop, HTTP bodies zeroed too, the process marked non-dumpable, core dumps off, umask 077. No `mlockall`: with systemd's default memory-lock limit it can make later allocations fail mid-rotation, which is worse than the swap it prevents.
 - **No secret values at rest.** State and audit hold key ids and keyed fingerprints (HMAC-SHA256, truncated to 128 bits, prefix `hm1:`). Stealing them gets you nothing to replay.
 - **Egress pinning.** Each provider gets its own transport that refuses any host but its own, over HTTPS only. Redirects are never followed, proxies from the environment are ignored, and errors keep only a status and a short message, never a response body.
-- **Signed config.** Every run checks `config.toml.sig` (from `ssh-keygen -Y sign -n countersign`) against `allowed_signers` before reading a byte of the config. Without this, an attacker who can edit one file adds a consumer that receives every new key forever. Consumer destinations are typed (a Railway service, an Infisical path), never arbitrary URLs. The checker is tested against a signature made by ssh-keygen. ed25519 keys only in v0.1.
-- **Tamper-evident audit.** Each entry hashes the one before it and is signed with an ed25519 key sealed with systemd-creds. State records the last entry's hash, so cutting entries off the end is caught too. Every run checks every signature before it does anything, and prints each new entry's hash to the journal, which keeps a copy off the state disk. `audit verify --pubkey` checks the log against the public key you wrote down at setup, which also catches a log re-signed with a new key.
-- **Supply chain.** Synchronous HTTP (ureq with rustls), no async runtime, few dependencies, no SSH library (the signature format is parsed in about 150 lines). cargo-deny in CI and signed releases come with publishing. No Docker image as the main distribution, given ARTEX's backdoored image.
+- **Signed config.** Every run checks `config.toml.signet` with signet (Plainlock/postQ, pinned by exact commit) before reading a byte of the config: hybrid Ed25519 + ML-DSA-65 signatures (RFC 10073 composite), k of n under a policy root pins in `/etc/signet/countersign`, namespace `countersign`, payload type `config`, subject `config`. Countersign refuses a policy that doesn't require a human signer, a threshold of at least 2 and distinct hosts for `config`, and signet refuses an older or reused generation. Without this, an attacker who can edit one file adds a consumer that receives every new key forever. Consumer destinations are typed (a Railway service, an Infisical path), never arbitrary URLs. Until December 2026 this was an OpenSSH `ssh-keygen -Y sign` check; for the move, signet's legacy path accepts the old `config.toml.sig` only for the exact file the pinned policy lists, only until the policy's end date, and never once a signet envelope has been accepted (`docs/migration-signet.md`).
+- **Tamper-evident audit.** Each entry hashes the one before it and is signed with an ed25519 key sealed with systemd-creds. State records the last entry's hash, so cutting entries off the end is caught too. Once a day the log gets a checkpoint entry signed with a second, post-quantum key (signet's ML-DSA-65 + Ed25519 composite) over the hash of the entry before it, so over the whole log up to there (see "Audit log signatures" below). Every run checks every signature and every checkpoint before it does anything, and prints each new entry's hash to the journal, which keeps a copy off the state disk. `audit verify --pubkey --pq-pubkey` checks the log against the public keys you wrote down at setup, which also catches a log re-signed with new keys.
+- **Supply chain.** Synchronous HTTP (ureq with rustls), no async runtime, few dependencies. signet brings aws-lc-rs (AWS's FIPS-validated C library, for ML-DSA) and so needs a C compiler to build (it built here on Linux x86_64 without CMake); that is the one heavy dependency, chosen because ML-DSA shouldn't be hand-rolled or taken from an unaudited crate (postQ's `docs/design.md` has the reasoning). cargo-deny in CI and signed releases come with publishing. No Docker image as the main distribution, given ARTEX's backdoored image.
 
 Not defended: root on the runner host during a run, or a compromised issuer account. The census and tripwire make the second visible; nothing local fixes it.
+
+## Audit log signatures: per entry or by checkpoint
+
+The audit key signs every entry with Ed25519. Ed25519 will fall to a large
+quantum computer, so a log kept for years could one day be rewritten and
+re-signed by someone who forges Ed25519. Two ways to close that were
+weighed, both built from existing pieces (signet's RFC 10073 composite, no
+new construction):
+
+1. **A composite signature on every entry.** Each entry would carry a
+   3,373-byte signature (about 4.5 KB in base64) where it now carries 64
+   bytes. Every run loads and checks the whole log, so the log and every
+   run's work grow with it, and the entry format changes for every reader.
+2. **Ed25519 on every entry, plus a periodic composite checkpoint.** A
+   `checkpoint` entry, signed with a separate composite key, covers the hash
+   of the entry before it. Each hash commits to everything earlier (SHA-256
+   is fine against quantum attacks at this size), so one checkpoint protects
+   the whole log up to that point. Entries keep their format and size.
+
+**Chosen: 2, once a day** (`CHECKPOINT_EVERY`, 24 hours; a run adds one when
+the last is at least a day old and there are entries since). What it buys
+and what it doesn't:
+
+- A checkpoint you recorded off the host proves everything before it.
+  Each checkpoint's line goes to the journal (`audit #SEQ HASH audit
+  checkpoint`); `audit verify --expect-checkpoint SEQ:HASH` checks the log
+  against one you wrote down, so a log rewritten before it fails even if
+  the rewriter could forge Ed25519 and stripped every checkpoint.
+- On the host, the checks are weaker, and the reason is plain: the host
+  signs a new checkpoint over whatever log it is shown. With the key pinned
+  (below), it refuses a log with more than 256 entries after its last
+  checkpoint (or with none); a checkpoint is added once a day, or sooner
+  after 128 entries, so a real log never gets near that. That stops only a
+  forger who keeps the log long. An Ed25519 forger can still replace the
+  whole log with one of 256 entries or fewer, or rewrite up to 256 entries
+  after the last real checkpoint, fix the state's head, and get the next
+  checkpoint signed over the forgery. Only the line you recorded off the
+  host is proof. `audit checkpoint-now SEQ:HASH` adopts a log that
+  predates checkpoints: once, only for a log with no checkpoint, and only
+  when you give the head the journal recorded.
+- The checkpoint key is its own credential (`audit-pq-key`), sealed like the
+  others, so the Ed25519 key alone can't make a checkpoint. Pin its
+  fingerprint in the signed config (`settings.audit_checkpoint_key`): then
+  a missing or different credential stops every run, so someone with the
+  host can't quietly turn checkpoints off or swap the key. Without the pin,
+  deleting the credential turns checkpoints off and only `check` says so.
+- A checkpoint's signature covers its own position (its sequence number)
+  and the previous hash, so it can't be moved to another log or place.
+- Both keys sit on the same host, so a root compromise of the host can sign
+  anything with either key, as before. Checkpoints are about the future
+  forger, not about the host.
+- Without the credential (and no pin), Countersign runs as before with no
+  checkpoints, and `check` and `audit verify` say so.
 
 ## Runner
 
@@ -156,12 +209,17 @@ These are documented rather than engineered away.
 - A minted OpenRouter key gets `limit_usd` as a lifetime total unless `limit_reset` is set. Match it to the key you adopt.
 - The host is the trust boundary. Anyone who becomes root there (or a user in the `docker` group, which amounts to root) can read the credential store's plaintext at run time or swap the binary. The signed config and the sandbox stop a config edit and a compromised workload; they don't stop a compromised host.
 - Linux and systemd only. macOS would need a launchd job.
-- Config signatures must come from an ed25519 key. Security-key (`sk-ssh-ed25519`) signatures, which would make every config change need a hardware tap, are a good v0.2 addition.
+- Config signatures need the policy's signers on separate machines. If two automatic signers share this host, they count once (signet counts distinct hosts), so a host compromise still can't sign a config without the human. Hardware-held signing keys are not supported by signet yet.
+- During the legacy window, the one listed config is protected by root's pin of a policy naming its exact hash plus one classical Ed25519 signature: not post-quantum. The window closes on its end date, or as soon as a signet-signed config is accepted.
+- signet's state is in `/var/lib/countersign/signet`. Deleting it stops every run (a missing state is never a fresh start). Recovering resets rollback protection: after `countersign-admin signet-init`, the first envelope accepted sets the baseline, so an older signed config placed first would be accepted. So: take `[legacy_sshsig]` out of the policy first, put the newly signed config (a generation above any you signed before) in place before the first run, and check that `check` reports that generation. postQ's `docs/ceremony.md` has the rest.
+- `--signet-state` and `--subject` on the command line point at another state or subject, which starts the generation records over. Only root can set them (in the unit or through `countersign-admin`); `check` prints which are in use.
+- `--insecure-unsigned-config` is refused on any host with a signet trust directory or state, so it can't be used to drop back to an unsigned config by deleting signature files.
+- The audit log has at most a day of entries after its last checkpoint.
 
 ## Phases
 
 - **v0.1 (built):** engine, signed config, signed audit, OpenRouter and Supabase issuers, Infisical, Railway, GitHub Actions, local file and trigger file consumers, smoke checks, systemd units, docs, fixture tests for every provider and whole runs against a fake cloud.
-- **v0.2:** xAI, Google, Neon (alternating roles), Vercel, GitHub App token broker, leak triggers, `burn --hard`, security-key config signatures, launchd.
+- **v0.2:** xAI, Google, Neon (alternating roles), Vercel, GitHub App token broker, leak triggers, `burn --hard`, hardware-held signing keys (in signet), launchd.
 - **v0.3:** exec plugins, a runtime-fetch client crate.
 
 ## v0.1 status
@@ -172,7 +230,8 @@ These are documented rather than engineered away.
   - 33 provider tests against fixture responses and the local filesystem, each checking the requests it sends as well as how it reads the answers.
   - 7 whole runs of the real CLI code against a fake cloud: a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file; a crashed deploy that rolls back; a stray copy that holds; a burn; a hand-made key the census catches; a tampered config and a tampered audit log; and a `check` that writes nothing. Each asserts that no request hit a dead key and no secret reached disk.
   - 21 unit tests for fingerprints, the signed audit chain, the config format and the signature check (one against a signature made by `ssh-keygen`).
-- Commands: `check`, `init`, `tick`, `rotate`, `burn`, `status`, `resolve`, `audit verify`, `audit-pubkey`, `keygen`, `demo`.
+- Commands: `check`, `init`, `tick`, `rotate`, `burn`, `status`, `resolve`, `audit verify`, `audit-pubkey`, `keygen`, `signet-init`, `demo`.
+- December 2026: the config check moved to signet and the audit log gained daily composite checkpoints. 101 tests pass (20 for the CLI, 48 in the engine, 33 for providers), including 4 whole runs for signet: the legacy window, a policy without a human, a swapped checkpoint key, and a pinned checkpoint key that can't be removed, swapped or stripped.
 
 ## Sources
 

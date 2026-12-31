@@ -39,6 +39,7 @@ pub fn event(e: &Event) -> Option<String> {
         Event::Adopted { current } => format!("adopted the live key {} ({})", current.key_id, current.fingerprint),
         Event::OrphanRevoked { key, .. } => format!("deleted {key}, left behind by a run that died mid-mint"),
         Event::Resolved { action } => format!("operator resolved the hold: {action}"),
+        Event::Checkpoint { .. } => "post-quantum checkpoint over the audit log so far".into(),
         Event::Alarm { .. } => return None,
     })
 }

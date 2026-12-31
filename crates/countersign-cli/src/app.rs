@@ -5,10 +5,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 
-use countersign_core::audit::{AuditLog, AuditSigner, Entry};
+use countersign_core::audit::{AuditLog, AuditSigner, CheckpointSigner, Entry};
 use countersign_core::ledger::Ledger;
 use countersign_core::{
     Alarm, Check, Consumer, Engine, EngineError, FingerprintKey, Issuer, KeyId, Phase, Resolution, SecretState, State,
@@ -27,13 +27,24 @@ use countersign_providers::trigger::TriggerFile;
 use crate::config::{
     self, Config, ConsumerConfig, Creds, IssuerConfig, SecretConfig, StoreConfig, consumer_name, parse_duration,
 };
-use crate::sshsig;
 use crate::text;
+use crate::trust::{self, SignedBy, TrustPaths};
 
 /// Credential file holding the HMAC key for fingerprints (64 hex chars).
 pub const FINGERPRINT_KEY: &str = "fingerprint-key";
 /// Credential file holding the audit log's ed25519 seed (64 hex chars).
 pub const AUDIT_KEY: &str = "audit-key";
+/// Credential file holding the audit checkpoint key: a signet (ML-DSA-65 +
+/// Ed25519) secret key, 64 bytes as 128 hex characters. Optional; without
+/// it the log gets no checkpoints and `check` says so.
+pub const AUDIT_PQ_KEY: &str = "audit-pq-key";
+/// How often the audit log gets a composite checkpoint.
+pub const CHECKPOINT_EVERY: u64 = 24 * 3600;
+/// With a pinned checkpoint key, a log with more entries than this after its
+/// last checkpoint (or with none) is refused: checkpoints come daily, and a
+/// day is a few dozen entries. A one-time `audit checkpoint-now` adopts a
+/// log that predates checkpoints.
+pub const MAX_UNCOVERED: usize = 256;
 
 /// Hands each provider a transport that can only reach its own hosts.
 pub trait Network {
@@ -65,36 +76,66 @@ pub struct App {
     pub config: Config,
     pub creds: Creds,
     /// Who signed the config, or None if it was loaded unsigned on purpose.
-    pub signed_by: Option<String>,
+    pub signed_by: Option<SignedBy>,
+    /// Where the signet trust and state were read from, and the subject.
+    pub trust: TrustPaths,
 }
 
-/// Read the config and check its signature before parsing a byte of it.
-pub fn load(config_path: &Path, allowed_signers: &Path, insecure_unsigned: bool) -> Result<App, String> {
-    let bytes = fs::read(config_path).map_err(|e| format!("{}: {e}", config_path.display()))?;
-    let sig_path = PathBuf::from(format!("{}.sig", config_path.display()));
-    let signed_by = match (fs::read_to_string(&sig_path), fs::read_to_string(allowed_signers)) {
-        (Ok(sig), Ok(signers)) => {
-            let allowed = sshsig::parse_allowed_signers(&signers, sshsig::NAMESPACE);
-            match sshsig::verify(&bytes, &sig, &allowed, sshsig::NAMESPACE) {
-                Ok(who) => Some(who),
-                Err(e) if !insecure_unsigned => return Err(format!("{}: {e}", sig_path.display())),
-                Err(_) => None,
+/// Read the config and check its signature with signet before parsing a
+/// byte of it. With `insecure_unsigned`, a config with no signature file at
+/// all is loaded unsigned; a signature that is present is still checked and
+/// a bad one is still refused.
+pub fn load(config_path: &Path, trust: &TrustPaths, insecure_unsigned: bool, now: u64) -> Result<App, String> {
+    if insecure_unsigned {
+        // Once a host has signet trust, the flag can't be used to drop back
+        // to an unsigned config by deleting the signature files, nor by
+        // pointing the trust paths somewhere empty.
+        let d = TrustPaths::default();
+        if trust.trust_dir != d.trust_dir || trust.signet_state != d.signet_state {
+            return Err("refusing --insecure-unsigned-config together with --trust-dir or --signet-state".into());
+        }
+        for p in [&trust.trust_dir, &trust.signet_state] {
+            match fs::symlink_metadata(p).map(|_| true).or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound { Ok(false) } else { Err(e) }
+            }) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(format!(
+                        "refusing --insecure-unsigned-config: {} exists, so this host checks signatures",
+                        p.display()
+                    ));
+                }
+                Err(e) => return Err(format!("{}: {e}", p.display())),
             }
         }
-        (Err(e), _) if !insecure_unsigned => {
-            return Err(format!(
-                "{}: {e}. The config must be signed: ssh-keygen -Y sign -f KEY -n countersign {}",
-                sig_path.display(),
-                config_path.display()
-            ));
-        }
-        (_, Err(e)) if !insecure_unsigned => return Err(format!("{}: {e}", allowed_signers.display())),
-        _ => None,
+    }
+    let (bytes, signed_by) = if insecure_unsigned && !trust::any_signature(config_path)? {
+        let b = fs::read(config_path).map_err(|e| format!("{}: {e}", config_path.display()))?;
+        (b, None)
+    } else {
+        let (b, by) = trust::open_config(config_path, trust, now)?;
+        (b, Some(by))
     };
     let text = String::from_utf8(bytes).map_err(|_| "config isn't UTF-8".to_string())?;
     let config = Config::parse(&text)?;
     let creds = Creds::from_env(&config)?;
-    Ok(App { config, creds, signed_by })
+    Ok(App { config, creds, signed_by, trust: trust.clone() })
+}
+
+/// The checkpoint key, if this host has one. Any error but "not there" is
+/// an error, never "no key".
+pub fn checkpoint_signer(creds: &Creds) -> Result<Option<CheckpointSigner>, String> {
+    let path = creds.dir().join(AUDIT_PQ_KEY);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("credential {AUDIT_PQ_KEY}: {e}")),
+    }
+    let v = creds.get(AUDIT_PQ_KEY)?;
+    let bytes = zeroize::Zeroizing::new(
+        hex::decode(v.expose().trim()).map_err(|_| format!("credential {AUDIT_PQ_KEY} isn't hex"))?,
+    );
+    CheckpointSigner::from_bytes(&bytes).map(Some).map_err(|e| format!("credential {AUDIT_PQ_KEY}: {e}"))
 }
 
 /// One secret's providers, built from its config.
@@ -243,15 +284,56 @@ struct Opened {
     fk: [u8; 32],
 }
 
+/// The checkpoint key, held to the fingerprint the signed config pins: with
+/// a pin, a missing or different key is an error.
+fn pinned_checkpoint_signer(app: &App) -> Result<Option<CheckpointSigner>, String> {
+    let c = checkpoint_signer(&app.creds)?;
+    match (&app.config.settings.audit_checkpoint_key, &c) {
+        (None, _) => Ok(c),
+        (Some(_), None) => Err(format!(
+            "the config pins an audit checkpoint key but the {AUDIT_PQ_KEY} credential isn't there"
+        )),
+        (Some(fp), Some(k)) if fp.trim().eq_ignore_ascii_case(&hex::encode(k.public_key().fingerprint())) => Ok(c),
+        (Some(fp), Some(k)) => Err(format!(
+            "the {AUDIT_PQ_KEY} credential (fingerprint {}) isn't the checkpoint key the config pins ({fp})",
+            hex::encode(k.public_key().fingerprint())
+        )),
+    }
+}
+
 fn open(app: &App) -> Result<Opened, String> {
+    open_with(app, false)
+}
+
+fn open_with(app: &App, adopt: bool) -> Result<Opened, String> {
     let fk = app.creds.key32(FINGERPRINT_KEY)?;
     let signer = AuditSigner::from_seed(app.creds.key32(AUDIT_KEY)?);
     let public = signer.public_key();
     let mut ledger = Ledger::open(app.config.state_dir()).map_err(|e| e.to_string())?;
-    let (state, audit) = ledger.load(Some(signer)).map_err(|e| e.to_string())?;
+    let (state, mut audit) = ledger.load(Some(signer)).map_err(|e| e.to_string())?;
     audit
         .verify_signed(&public)
         .map_err(|e| format!("the audit log doesn't verify against this host's audit key: {e}"))?;
+    if let Some(c) = pinned_checkpoint_signer(app)? {
+        audit
+            .verify_checkpoints(c.public_key())
+            .map_err(|e| format!("the audit log's checkpoints don't verify against this host's checkpoint key: {e}"))?;
+        if app.config.settings.audit_checkpoint_key.is_some() && !adopt && audit.uncovered() > MAX_UNCOVERED {
+            let has_any = audit.entries().iter().any(|e| matches!(e.event, countersign_core::audit::Event::Checkpoint { .. }));
+            return Err(if has_any {
+                format!(
+                    "the audit log has {} entries after its last checkpoint (the limit is {MAX_UNCOVERED}): the log may have been rewritten after that checkpoint. Compare it with the checkpoint lines you recorded off this host (`audit verify --expect-checkpoint`); don't adopt it",
+                    audit.uncovered()
+                )
+            } else {
+                format!(
+                    "the audit log has {} entries and no checkpoint: checkpoints may have been stripped. Only if this log predates checkpoints, compare its head with the journal's last `audit #` line and adopt it with `countersign audit checkpoint-now SEQ:HASH`",
+                    audit.uncovered()
+                )
+            });
+        }
+        audit = audit.with_checkpointer(c);
+    }
     Ok(Opened { ledger, state, audit, fk })
 }
 
@@ -361,6 +443,52 @@ pub fn run(app: &App, net: &dyn Network, now: u64, what: Run) -> Out {
             return out.fail(e.to_string());
         }
     }
+    match audit.checkpoint_if_due(now, CHECKPOINT_EVERY) {
+        Ok(true) => match ledger.save(&mut state, None, &audit) {
+            Ok(new) => out.lines.extend(new.iter().map(echo)),
+            Err(e) => return out.fail(e.to_string()),
+        },
+        Ok(false) => {}
+        Err(e) => out.error(format!("audit checkpoint: {e}")),
+    }
+    out
+}
+
+/// Add the first checkpoint: once, to adopt a log that predates checkpoints.
+/// `expect_head` is `SEQ:HASH` of the log's last entry as the journal
+/// recorded it, so the operator compares before signing. A log that already
+/// has a checkpoint is never adopted this way.
+pub fn audit_checkpoint_now(app: &App, now: u64, expect_head: &str) -> Out {
+    let mut out = Out::default();
+    let Opened { mut ledger, mut state, mut audit, .. } = match open_with(app, true) {
+        Ok(o) => o,
+        Err(e) => return out.fail(e),
+    };
+    if audit.entries().iter().any(|e| matches!(e.event, countersign_core::audit::Event::Checkpoint { .. })) {
+        out.needs_human = true;
+        return out.fail("the log already has a checkpoint, so it isn't adopted again: compare it with your off-host checkpoint lines instead");
+    }
+    match (audit.head(), expect_head.split_once(':')) {
+        (Some(h), Some((seq, hash))) if seq.parse::<u64>().ok() == Some(h.seq) && hash.trim().eq_ignore_ascii_case(&h.hash) => {}
+        (Some(h), _) => {
+            out.needs_human = true;
+            return out.fail(format!(
+                "the log's head is #{} {}, not what you gave; compare with the journal before adopting",
+                h.seq, h.hash
+            ));
+        }
+        (None, _) => return out.fail("the log is empty; nothing to adopt"),
+    }
+    match audit.checkpoint_now(now) {
+        Ok(true) => {}
+        Ok(false) => return out.fail(format!("no checkpoint added: the log is empty, already ends in one, or there is no {AUDIT_PQ_KEY} credential")),
+        Err(e) => return out.fail(format!("audit checkpoint: {e}")),
+    }
+    match ledger.save(&mut state, None, &audit) {
+        Ok(new) => out.lines.extend(new.iter().map(echo)),
+        Err(e) => return out.fail(e.to_string()),
+    }
+    out.say("checkpoint added; write its line (audit #SEQ HASH) down off this host for `audit verify --expect-checkpoint`");
     out
 }
 
@@ -379,6 +507,9 @@ pub fn init(app: &App, net: &dyn Network, now: u64, secret: &str, key_id: Option
     match engine.adopt(now, &mut st, &mut audit, key_id.map(KeyId)) {
         Ok(k) => out.say(format!("{secret}: adopted {} ({}); first rotation in {}", k.key_id, k.fingerprint, text::span(engine.policy().every_secs))),
         Err(e) => return out.fail(format!("{secret}: {e}")),
+    }
+    if let Err(e) = audit.checkpoint_if_due(now, CHECKPOINT_EVERY) {
+        out.error(format!("audit checkpoint: {e}"));
     }
     match ledger.save(&mut state, Some((secret, &st)), &audit) {
         Ok(new) => out.lines.extend(new.iter().map(echo)),
@@ -399,6 +530,9 @@ pub fn resolve(app: &App, net: &dyn Network, now: u64, secret: &str, how: Resolu
     };
     let mut st = state.secrets.get(secret).cloned().unwrap_or_default();
     let step = engine.resolve(now, &mut st, &mut audit, how);
+    if let Err(e) = audit.checkpoint_if_due(now, CHECKPOINT_EVERY) {
+        out.error(format!("audit checkpoint: {e}"));
+    }
     match ledger.save(&mut state, Some((secret, &st)), &audit) {
         Ok(new) => out.lines.extend(new.iter().map(echo)),
         Err(e) => return out.fail(e.to_string()),
@@ -460,10 +594,22 @@ pub fn status(app: &App, now: u64) -> Out {
     out
 }
 
-/// Check the audit log: the chain, the head the state file recorded, and
-/// every signature. Against `pubkey` if given (the one you wrote down at
-/// setup), else against this host's own audit key.
-pub fn audit_verify(app: &App, pubkey: Option<&str>) -> Out {
+/// What `audit verify` checks against. Keys you wrote down at setup beat
+/// this host's own.
+#[derive(Default)]
+pub struct VerifyArgs<'a> {
+    pub pubkey: Option<&'a str>,
+    /// A file with the base64 checkpoint key, or `-` for stdin (the
+    /// sandbox can't read your home directory).
+    pub pq_pubkey: Option<&'a str>,
+    /// `SEQ:HASH` of a checkpoint recorded off this host (from the journal
+    /// line `audit #SEQ HASH audit checkpoint`).
+    pub expect_checkpoint: Option<&'a str>,
+}
+
+/// Check the audit log: the chain, the head the state file recorded, every
+/// Ed25519 signature and every checkpoint.
+pub fn audit_verify(app: &App, args: &VerifyArgs) -> Out {
     let mut out = Out::default();
     let mut ledger = match Ledger::open(app.config.state_dir()) {
         Ok(l) => l,
@@ -476,7 +622,7 @@ pub fn audit_verify(app: &App, pubkey: Option<&str>) -> Out {
             return out.fail(format!("audit log is broken: {e}"));
         }
     };
-    let (key, source) = match pubkey {
+    let (key, source) = match args.pubkey {
         Some(hex) => match hex::decode(hex.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) {
             Some(k) => (k, "the key you gave"),
             None => return out.fail("--pubkey must be 64 hex characters"),
@@ -489,9 +635,65 @@ pub fn audit_verify(app: &App, pubkey: Option<&str>) -> Out {
     match audit.verify_signed(&key) {
         Ok(()) => {
             out.say(format!("audit log OK: {} entries, every one signed by {source}", audit.entries().len()));
-            if pubkey.is_none() {
+            if args.pubkey.is_none() {
                 out.say("pass --pubkey with the key from `countersign audit-pubkey` you wrote down at setup to rule out a rewritten log");
             }
+        }
+        Err(e) => {
+            out.needs_human = true;
+            out.error(format!("audit log does not verify: {e}"));
+            return out;
+        }
+    }
+    // A checkpoint recorded off the host needs only the chain (checked
+    // above), so it is compared even when no checkpoint key is available.
+    if let Some(want) = args.expect_checkpoint {
+        let Some((seq, hash)) = want.split_once(':').and_then(|(s, h)| s.parse::<u64>().ok().map(|s| (s, h))) else {
+            return out.fail("--expect-checkpoint takes SEQ:HASH");
+        };
+        match audit.entries().get(seq as usize) {
+            Some(e) if matches!(e.event, countersign_core::audit::Event::Checkpoint { .. }) && e.hash.eq_ignore_ascii_case(hash.trim()) => {
+                out.say(format!("checkpoint #{seq} matches the one you recorded"));
+            }
+            _ => {
+                out.needs_human = true;
+                out.error(format!("checkpoint #{seq} is missing or differs from the one you recorded: the log was rewritten"));
+            }
+        }
+    }
+    let pq = match args.pq_pubkey {
+        Some(src) => match read_pq_pubkey(src) {
+            Ok(k) => Some((k, "the checkpoint key you gave")),
+            Err(e) => return out.fail(e),
+        },
+        None => match pinned_checkpoint_signer(app) {
+            Ok(Some(c)) => Some((c.public_key().clone(), "this host's own checkpoint key")),
+            Ok(None) => None,
+            Err(e) => return out.fail(e),
+        },
+    };
+    if let (Some(fp), Some((k, _))) = (&app.config.settings.audit_checkpoint_key, &pq)
+        && !fp.trim().eq_ignore_ascii_case(&hex::encode(k.fingerprint()))
+    {
+        out.needs_human = true;
+        return out.fail("that checkpoint key isn't the one the signed config pins");
+    }
+    let Some((k, source)) = pq else {
+        out.say("checkpoints: not checked (no checkpoint key given and none on this host)");
+        return out;
+    };
+    match audit.verify_checkpoints(&k) {
+        Ok((0, _)) if !audit.entries().is_empty() => {
+            out.needs_human = true;
+            out.error("checkpoints: none in a non-empty log, though a checkpoint key was given");
+        }
+        Ok((_, last)) => {
+            let after = audit.uncovered();
+            out.say(format!(
+                "checkpoints OK: signed by {source}; the last is #{}, with {after} entr{} after it",
+                last.map(|s| s.to_string()).unwrap_or_else(|| "none (empty log)".into()),
+                if after == 1 { "y" } else { "ies" }
+            ));
         }
         Err(e) => {
             out.needs_human = true;
@@ -499,6 +701,19 @@ pub fn audit_verify(app: &App, pubkey: Option<&str>) -> Out {
         }
     }
     out
+}
+
+fn read_pq_pubkey(src: &str) -> Result<signet::PublicKey, String> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+    let mut text = String::new();
+    if src == "-" {
+        std::io::stdin().take(8192).read_to_string(&mut text).map_err(|e| format!("stdin: {e}"))?;
+    } else {
+        text = fs::read_to_string(src).map_err(|e| format!("{src}: {e}"))?;
+    }
+    let b = base64::engine::general_purpose::STANDARD.decode(text.trim()).map_err(|_| format!("{src} isn't base64"))?;
+    signet::PublicKey::from_bytes(&b).map_err(|e| format!("{src}: {e}"))
 }
 
 /// Read-only checks against every provider: credentials load, the issuer
@@ -509,6 +724,27 @@ pub fn check(app: &App, net: &dyn Network) -> Out {
     match &app.signed_by {
         Some(who) => out.say(format!("config signed by {who}")),
         None => out.say("config is NOT signed (--insecure-unsigned-config)"),
+    }
+    out.say(format!(
+        "signet trust {}, state {}, subject {}",
+        app.trust.trust_dir.display(),
+        app.trust.signet_state.display(),
+        app.trust.subject
+    ));
+    match pinned_checkpoint_signer(app) {
+        Ok(Some(c)) => out.say(format!(
+            "audit checkpoints: on (key fingerprint {}, {})",
+            hex::encode(c.public_key().fingerprint()),
+            if app.config.settings.audit_checkpoint_key.is_some() {
+                "pinned by the signed config"
+            } else {
+                "NOT pinned: set settings.audit_checkpoint_key so it can't be switched off quietly"
+            }
+        )),
+        Ok(None) => out.say(format!(
+            "audit checkpoints: OFF (no {AUDIT_PQ_KEY} credential); entries are signed with Ed25519 only"
+        )),
+        Err(e) => out.error(e),
     }
     let fk = match app.creds.key32(FINGERPRINT_KEY) {
         Ok(k) => FingerprintKey::from_bytes(k),
@@ -569,36 +805,93 @@ pub fn check(app: &App, net: &dyn Network) -> Out {
     out
 }
 
-/// Make the two host keys in `dir`, refusing to overwrite. Prints the audit
-/// public key: write it down somewhere off this host.
-pub fn keygen(dir: &Path) -> Out {
+/// Make `dir` (mode 0700), or accept it if it is already a directory owned
+/// by us, never a symlink.
+fn key_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match fs::symlink_metadata(dir) {
+        Ok(m) => {
+            if !m.file_type().is_dir() {
+                return Err(format!("{} exists and isn't a plain directory (a symlink?)", dir.display()));
+            }
+            // SAFETY: geteuid has no preconditions.
+            let me = unsafe { libc::geteuid() };
+            if m.uid() != me {
+                return Err(format!("{} isn't owned by the user running this", dir.display()));
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("{}: {e}", dir.display())),
+        Err(e) => Err(format!("{}: {e}", dir.display())),
+    }
+}
+
+fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let file = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path);
+    file.and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    })
+    .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Make the host keys in `dir`, refusing to overwrite: the fingerprint key,
+/// the audit key and the audit checkpoint key (or, with `pq_only`, just the
+/// checkpoint key, for a host set up before checkpoints). Prints the public
+/// keys: write them down somewhere off this host.
+pub fn keygen(dir: &Path, pq_only: bool) -> Out {
     let mut out = Out::default();
-    if let Err(e) = fs::create_dir_all(dir).and_then(|_| fs::set_permissions(dir, fs::Permissions::from_mode(0o700))) {
-        return out.fail(format!("{}: {e}", dir.display()));
+    if let Err(e) = key_dir(dir) {
+        return out.fail(e);
     }
-    let mut audit_seed = zeroize::Zeroizing::new([0u8; 32]);
-    for name in [FINGERPRINT_KEY, AUDIT_KEY] {
-        let mut key = zeroize::Zeroizing::new([0u8; 32]);
-        if let Err(e) = getrandom::fill(key.as_mut()) {
-            return out.fail(format!("no randomness: {e}"));
+    if !pq_only {
+        let mut audit_seed = zeroize::Zeroizing::new([0u8; 32]);
+        for name in [FINGERPRINT_KEY, AUDIT_KEY] {
+            let mut key = zeroize::Zeroizing::new([0u8; 32]);
+            if let Err(e) = getrandom::fill(key.as_mut()) {
+                return out.fail(format!("no randomness: {e}"));
+            }
+            let path = dir.join(name);
+            if let Err(e) = write_new(&path, zeroize::Zeroizing::new(hex::encode(key.as_ref())).as_bytes(), 0o600) {
+                return out.fail(e);
+            }
+            if name == AUDIT_KEY {
+                *audit_seed = *key;
+            }
+            out.say(format!("wrote {}", path.display()));
         }
-        let path = dir.join(name);
-        let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path);
-        let written = file.and_then(|mut f| {
-            f.write_all(zeroize::Zeroizing::new(hex::encode(key.as_ref())).as_bytes())?;
-            f.sync_all()
-        });
-        if let Err(e) = written {
-            return out.fail(format!("{}: {e}", path.display()));
-        }
-        if name == AUDIT_KEY {
-            *audit_seed = *key;
-        }
-        out.say(format!("wrote {}", path.display()));
+        let public = hex::encode(AuditSigner::from_seed(*audit_seed).public_key());
+        out.say(format!("audit public key: {public}"));
+        out.say("write it down off this host; `countersign audit verify --pubkey` checks the log against it");
     }
-    let public = hex::encode(AuditSigner::from_seed(*audit_seed).public_key());
-    out.say(format!("audit public key: {public}"));
-    out.say("write it down off this host; `countersign audit verify --pubkey` checks the log against it");
+    let sk = match signet::SecretKey::generate() {
+        Ok(k) => k,
+        Err(e) => return out.fail(format!("no randomness: {e}")),
+    };
+    let path = dir.join(AUDIT_PQ_KEY);
+    if let Err(e) = write_new(&path, zeroize::Zeroizing::new(hex::encode(sk.as_bytes())).as_bytes(), 0o600) {
+        return out.fail(e);
+    }
+    out.say(format!("wrote {}", path.display()));
+    let pk = match sk.public_key() {
+        Ok(p) => p,
+        Err(e) => return out.fail(e.to_string()),
+    };
+    use base64::Engine as _;
+    let pub_path = dir.join(format!("{AUDIT_PQ_KEY}.pub"));
+    if let Err(e) = write_new(&pub_path, format!("{}\n", base64::engine::general_purpose::STANDARD.encode(pk.as_bytes())).as_bytes(), 0o644) {
+        return out.fail(e);
+    }
+    out.say(format!(
+        "wrote {} (public; fingerprint {})",
+        pub_path.display(),
+        hex::encode(pk.fingerprint())
+    ));
+    out.say("copy that .pub file off this host; `countersign audit verify --pq-pubkey FILE` checks the checkpoints against it");
     out
 }
 
@@ -608,8 +901,15 @@ pub fn audit_pubkey(creds: &Creds) -> Out {
         Ok(seed) => out.say(hex::encode(AuditSigner::from_seed(seed).public_key())),
         Err(e) => out.error(e),
     }
+    match checkpoint_signer(creds) {
+        Ok(Some(c)) => {
+            use base64::Engine as _;
+            out.say(format!("checkpoint key: {}", base64::engine::general_purpose::STANDARD.encode(c.public_key().as_bytes())));
+        }
+        Ok(None) => out.say("checkpoint key: none on this host"),
+        Err(e) => out.error(e),
+    }
     out
 }
 
-pub use config::DEFAULT_ALLOWED_SIGNERS;
 pub use config::DEFAULT_CONFIG;

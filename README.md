@@ -17,9 +17,9 @@ Countersign revokes on proof:
 
 The things that could turn it into a weapon are locked down too:
 
-- The config is checked against your SSH signature on every run, so nobody can quietly add a destination that receives every new key.
+- The config is checked on every run against signatures from signet (hybrid Ed25519 + ML-DSA-65, two of three signers with a human required, under a policy pinned by root), so nobody can quietly add a destination that receives every new key.
 - State and the audit log hold key ids and keyed fingerprints, never secret values.
-- Every audit entry is hash-chained and signed, and every run checks the whole log before it does anything.
+- Every audit entry is hash-chained and signed, and once a day the log gets a post-quantum checkpoint over everything before it. Every run checks the whole log before it does anything.
 - Each provider can only talk to its own hosts, over HTTPS, with no redirects.
 
 ## How a rotation goes
@@ -60,8 +60,9 @@ To run it for real, follow [docs/install.md](docs/install.md): build, make the t
 | `burn NAME... \| --all` | Rotate now and revoke the old key as soon as the new one is live. |
 | `status` | Where each secret stands. |
 | `resolve NAME --revoke \| --drain \| --rolled-back` | Settle a held rotation once you've found the stray copy. |
-| `audit verify [--pubkey HEX]` | Check every entry's chain link and signature. |
-| `keygen DIR`, `audit-pubkey` | Make the host keys; print the audit public key to write down. |
+| `audit verify [--pubkey HEX] [--pq-pubkey FILE]` | Check every entry's chain link and signature, and every checkpoint. |
+| `keygen DIR`, `audit-pubkey` | Make the host keys; print the audit public keys to write down. |
+| `signet-init` | Create signet's empty state, once, at install (through `countersign-admin`). |
 
 Exit code 3 means a person needs to look: an alarm, a hold, or a rollback. The service's `OnFailure=` hands that to `countersign-alert`, which logs it at crit and runs your `/etc/countersign/alert-hook`.
 
@@ -71,11 +72,11 @@ Exit code 3 means a person needs to look: an alarm, a hold, or a rollback. The s
 cargo test --workspace
 ```
 
-95 tests:
+101 tests:
 
-- 46 in the engine: fingerprints, the signed audit chain, and 34 whole rotations against a mock world, covering stray copies, tripwires, free-model traffic, slow and failed deploys, a rollback whose own reload fails, a reload that reports success but changes nothing, mint timeouts, crashes at every step, failed revokes and store drift.
+- 48 in the engine: fingerprints, the signed audit chain and its checkpoints, and 34 whole rotations against a mock world, covering stray copies, tripwires, free-model traffic, slow and failed deploys, a rollback whose own reload fails, a reload that reports success but changes nothing, mint timeouts, crashes at every step, failed revokes and store drift.
 - 33 provider tests against fixture responses, checking the requests each provider sends as well as how it reads the answers.
-- 16 for the CLI: the config format, the SSH signature check (including a signature made by `ssh-keygen`), and 7 whole runs of the real code against a fake cloud, from a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file, to a tampered config and audit log.
+- 20 for the CLI: the config format; the old SSH signature code, kept for the legacy tests (including a signature made by `ssh-keygen`); and 11 whole runs of the real code against a fake cloud, from a clean rotation through OpenRouter, Infisical, Railway, GitHub and a file, to a tampered config and audit log, a config signed only by machines, a rollback of the config, a policy without a human, the legacy window, a swapped checkpoint key, and checkpoints that can't be removed, swapped or stripped once pinned.
 
 Most assert that no request ever hit a dead key and no secret value reached disk.
 
@@ -87,7 +88,7 @@ Most assert that no request ever hit a dead key and no secret value reached disk
 
 `countersign check` plus one rotation against throwaway accounts will settle all three.
 
-Linux with systemd only for now. Config signatures need an ed25519 SSH key.
+Linux with systemd only for now. Config signatures come from signet (`Plainlock/postQ`, pinned by commit); see `docs/migration-signet.md` for hosts set up with SSH signatures.
 
 ## Layout
 
